@@ -136,6 +136,38 @@ struct StepProfile {
     std::vector<std::pair<std::string, double>> stage_ms;
 };
 
+class IModelBackend;
+
+// ============================================================================
+// Batch-Size Pipeline Dispatch Descriptor
+// Allows a backend to register distinct Decode/Prefill pipelines (or separate
+// sub-backends) per inclusive [min_batch, max_batch] range (max_batch <= 0 -> ∞).
+// ============================================================================
+enum class BatchMatchMode : uint8_t {
+    ActiveBatch = 0, // Decode: batch.active_batch | Prefill: batch.items.size()
+    BucketBatch = 1, // Decode: batch.bucket_batch | Prefill: batch.total_tokens
+};
+
+using DecodePipelineFn  = std::function<void(const DecodeBatch&, std::vector<int32_t>&, StepProfile*)>;
+using PrefillPipelineFn = std::function<void(const PrefillBatch&, std::vector<int32_t>&, StepProfile*)>;
+using WarmupPipelineFn  = std::function<void(const std::vector<int>&)>;
+
+struct BatchPipelineRoute {
+    std::string name;              // Route label shown in metrics/logs (e.g., "small_batch", "large_batch")
+    int min_batch = 1;             // Inclusive lower bound (>= 1)
+    int max_batch = 0;             // Inclusive upper bound (<= 0 means unbounded)
+    BatchMatchMode match_mode = BatchMatchMode::ActiveBatch;
+
+    // Option A: shared-weight callbacks inside one IModelBackend plugin
+    DecodePipelineFn  decode_fn;
+    PrefillPipelineFn prefill_fn;
+    WarmupPipelineFn  warmup_fn;
+
+    // Option B: non-owning pointer to a dedicated IModelBackend for this batch range
+    // (used for decode/prefill/warmup whenever the corresponding callback above is null)
+    IModelBackend* sub_backend = nullptr;
+};
+
 // ============================================================================
 // IModelBackend — Core Plugin Interface (Zero Built-In Model Backends!)
 // ============================================================================
@@ -152,6 +184,11 @@ public:
         const ModelConfig& model_cfg,
         const RuntimeConfig& rt_cfg,
         WeightStore& weights) = 0;
+
+    // 1b. Optional: register batch-size range pipelines (called after init(), before warmup()).
+    // Each route binds an inclusive [min_batch, max_batch] interval to a specialized pipeline or
+    // sub-backend; uncovered batch sizes automatically fall back to prefill() / decode_step().
+    virtual std::vector<BatchPipelineRoute> register_batch_pipelines() { return {}; }
 
     // 2. Optional warmup (cuBLASLt autotune, static CUDA Graph bucket capture)
     virtual void warmup(const std::vector<int>& /*decode_buckets*/) {}

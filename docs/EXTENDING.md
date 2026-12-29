@@ -188,6 +188,41 @@ pool.media_loader().register_decoder([](const uint8_t* bytes, size_t len, anon::
 
 ---
 
+## 6. 可选扩展点：按 Batch Size 区间分发多套 Pipeline / 子后端
+
+头文件：[`include/anon/backend.hpp`](../include/anon/backend.hpp)、[`include/anon/batch_router.hpp`](../include/anon/batch_router.hpp)
+
+小 Batch（带宽受限 / GEMV / PDL）与大 Batch（算力受限 / Tensor Core GEMM）往往需要截然不同的执行流水线。`anon.cpp` 在调度器内原生集成了 `O(1)` 查表分发器 `BatchPipelineRouter`，支持两种注册形态，并自动在 `/health` 和 Prometheus `/metrics` 中上报各区间步数与 token 统计：
+
+- **方式 A（单后端共享显存权重，按区间注册多条 Pipeline）**：在 `IModelBackend` 中重写 `register_batch_pipelines()`，返回若干互不重叠的 `[min_batch, max_batch]`（`max_batch <= 0` 表示无上限）路由；未覆盖的区间自动回退到默认 `prefill()` / `decode_step()`；`warmup_fn` 自动仅接收落入该区间的 `decode_buckets` 子集。
+
+```cpp
+std::vector<anon::BatchPipelineRoute> register_batch_pipelines() override {
+    return {
+        {"small_batch", 1, 1, anon::BatchMatchMode::ActiveBatch,
+         [this](const anon::DecodeBatch& b, std::vector<int32_t>& out, anon::StepProfile* p) {
+             decode_small_batch(b, out, p);
+         },
+         nullptr,
+         [this](const std::vector<int>& bkts) { warmup_small_batch(bkts); }},
+        {"large_batch", 2, 0, anon::BatchMatchMode::ActiveBatch,
+         [this](const anon::DecodeBatch& b, std::vector<int32_t>& out, anon::StepProfile* p) {
+             decode_large_batch(b, out, p);
+         }},
+    };
+}
+```
+
+- **方式 B（多个独立 `IModelBackend` 类按区间组合）**：使用 `anon::CompositeBatchBackend` 直接按 `[min_batch, max_batch]` 挂接多套完全独立的后端实现：
+
+```cpp
+auto comp = std::make_unique<anon::CompositeBatchBackend>();
+comp->add_range("small_be", 1, 8, std::make_unique<SmallBatchBackend>());
+comp->add_range("large_be", 9, 0, std::make_unique<LargeBatchBackend>());
+```
+
+---
+
 ## 编译与加载 `.so` 插件
 
 ```bash

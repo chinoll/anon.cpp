@@ -21,7 +21,7 @@
 
 **`anon.cpp` 的边界很明确**：
 
-- **包含什么**：零第三方重依赖的 Linux C++20 服务宿主——HTTP/1.1 与裸二进制接口、双家族分词器、零拷贝权重容器、Continuous Batching 与 Paged KV / 槽位调度、多 GPU 池、后端目标硬件/CUDA/驱动版本自动校验器（不符时加载即告警）、Arrow 兼容 C ABI（供 Python/Rust/Go 离线批跑直接调用），以及可选的 CUDA 运行期辅助工具箱（`ScratchArena`、`OneShotMetadataDMA`、`BucketedGraphCache`、`CuBlasLtPlanCache` 等）。
+- **包含什么**：零第三方重依赖的 Linux C++20 服务宿主——HTTP/1.1 与裸二进制接口、双家族分词器、零拷贝权重容器、Continuous Batching 与 Paged KV / 槽位调度、`O(1)` **按 Batch Size 区间分发多套 Pipeline / 子后端**（`register_batch_pipelines` / `CompositeBatchBackend`）、多 GPU 池、后端目标硬件/CUDA/驱动版本自动校验器（不符时加载即告警）、Arrow 兼容 C ABI（供 Python/Rust/Go 离线批跑直接调用），以及可选的 CUDA 运行期辅助工具箱（`ScratchArena`、`OneShotMetadataDMA`、`BucketedGraphCache`、`CuBlasLtPlanCache` 等）。
 - **不包含什么**：
   - **不包含任何模型推理后端**——所有模型计算通过动态加载外部 `.so` 插件（`IModelBackend`）完成；
   - **核心不绑定 OpenAI 兼容协议或 Base64 图像编解码**——需要外部协议时通过 `IProtocolAdapter` 外挂路由即可，不给核心热路径增加序列化负担。
@@ -100,6 +100,16 @@ public:
     // 可选：登记优化目标硬件与 CUDA / 驱动最低版本；加载环境不符时自动弹出 WARNING
     anon::HardwareTarget target_hardware() const override {
         return {"sm_120a", "RTX 5090", 0, -1, 170, 32, "12.8", "570.0"};
+    }
+
+    // 可选：按 [min_batch, max_batch] 区间注册多套 Decode/Prefill Pipeline 或独立子后端
+    std::vector<anon::BatchPipelineRoute> register_batch_pipelines() override {
+        return {
+            {"small_batch", 1, 1, anon::BatchMatchMode::ActiveBatch,
+             [this](const auto& b, auto& out, auto* p) { decode_small_batch(b, out, p); }},
+            {"large_batch", 2, 0, anon::BatchMatchMode::ActiveBatch,
+             [this](const auto& b, auto& out, auto* p) { decode_large_batch(b, out, p); }},
+        };
     }
 
     anon::ModelCapabilities init(int device_id, const anon::ModelConfig& mcfg,

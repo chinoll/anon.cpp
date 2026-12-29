@@ -1514,6 +1514,32 @@ public:
         return caps;
     }
 
+    std::vector<anon::BatchPipelineRoute> register_batch_pipelines() override {
+        anon::BatchPipelineRoute small_route;
+        small_route.name = "small_batch";
+        small_route.min_batch = 1;
+        small_route.max_batch = 1;
+        small_route.match_mode = anon::BatchMatchMode::ActiveBatch;
+        small_route.decode_fn = [this](const anon::DecodeBatch& b,
+                                       std::vector<int32_t>& out,
+                                       anon::StepProfile* prof) {
+            decode_step_small_batch(b, out, prof);
+        };
+
+        anon::BatchPipelineRoute large_route;
+        large_route.name = "large_batch";
+        large_route.min_batch = 2;
+        large_route.max_batch = 0; // unbounded
+        large_route.match_mode = anon::BatchMatchMode::ActiveBatch;
+        large_route.decode_fn = [this](const anon::DecodeBatch& b,
+                                       std::vector<int32_t>& out,
+                                       anon::StepProfile* prof) {
+            decode_step_large_batch(b, out, prof);
+        };
+
+        return {std::move(small_route), std::move(large_route)};
+    }
+
     void warmup(const std::vector<int>& decode_buckets) override {
         decode_buckets_ = decode_buckets;
         impl_->warmup();
@@ -1696,6 +1722,91 @@ public:
         const anon::DecodeBatch& batch,
         std::vector<int32_t>& out_next_tokens,
         anon::StepProfile* opt_profile) override {
+        if (batch.active_batch == 1) {
+            decode_step_small_batch(batch, out_next_tokens, opt_profile);
+        } else {
+            decode_step_large_batch(batch, out_next_tokens, opt_profile);
+        }
+    }
+
+    void decode_step_small_batch(
+        const anon::DecodeBatch& batch,
+        std::vector<int32_t>& out_next_tokens,
+        anon::StepProfile* opt_profile) {
+        auto td0 = std::chrono::steady_clock::now();
+        HY_CUDA_CHECK(cudaSetDevice(impl_->cfg.device_id));
+        if (batch.active_batch <= 0) { out_next_tokens.clear(); return; }
+
+        const int page_size = impl_->cfg.page_size;
+        const size_t stride = impl_->dec_meta_stride;
+        int32_t* h_dec_tok  = impl_->h_dec_meta + 0 * stride;
+        int32_t* h_dec_pos  = impl_->h_dec_meta + 1 * stride;
+        int32_t* h_dec_pid  = impl_->h_dec_meta + 2 * stride;
+        int32_t* h_dec_poff = impl_->h_dec_meta + 3 * stride;
+        int32_t* h_dec_kvi  = impl_->h_dec_meta + 4 * stride;
+        int32_t* h_dec_kvl  = impl_->h_dec_meta + 5 * stride;
+        int32_t* h_dec_idx  = impl_->h_dec_meta + 6 * stride;
+
+        const int new_pos = batch.seq_lens[0] - 1;
+        const int32_t* idx = batch.kv_indices.data();
+        const int idx_cnt = static_cast<int>(batch.kv_indices.size());
+        h_dec_tok[0]  = batch.input_token_ids[0];
+        h_dec_pos[0]  = new_pos;
+        h_dec_pid[0]  = idx[batch.kv_indptr[0] + (new_pos / page_size)];
+        h_dec_poff[0] = new_pos % page_size;
+        h_dec_kvi[0]  = 0;
+        h_dec_kvi[1]  = idx_cnt;
+        h_dec_kvl[0]  = batch.kv_last_page_len[0];
+        if (idx_cnt > 0) {
+            std::memcpy(h_dec_idx, idx, static_cast<size_t>(idx_cnt) * sizeof(int32_t));
+        }
+
+        const size_t dma_bytes = (6 * stride + static_cast<size_t>(idx_cnt)) * sizeof(int32_t);
+        HY_CUDA_CHECK(cudaMemcpyAsync(impl_->d_dec_meta, impl_->h_dec_meta, dma_bytes, cudaMemcpyHostToDevice, impl_->stream));
+
+        auto td_gpu0 = std::chrono::steady_clock::now();
+        PrefillPlanHandle dplan{};
+        if (!impl_->cfg.fp8_attn) {
+            impl_->h_qo_indptr[0] = 0;
+            impl_->h_qo_indptr[1] = 1;
+            dplan = fi_plan_paged_prefill(
+                impl_->fi_ws, impl_->h_qo_indptr, h_dec_kvi, 1, 1, page_size,
+                false, impl_->cfg.use_cuda_graph, 1, impl_->stream, false);
+        }
+        if (impl_->cfg.use_cuda_graph) {
+            DecodeGraphKey gkey{1, dplan.plan_vec};
+            auto git = impl_->small_decode_graphs.find(gkey);
+            if (git == impl_->small_decode_graphs.end()) {
+                HY_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
+                CapturedGraph cg{};
+                HY_CUDA_CHECK(cudaStreamBeginCapture(impl_->stream, cudaStreamCaptureModeRelaxed));
+                launch_decode_step_dispatch(1, impl_->fi_ws, dplan);
+                HY_CUDA_CHECK(cudaStreamEndCapture(impl_->stream, &cg.graph));
+                HY_CUDA_CHECK(cudaGraphInstantiate(&cg.exec, cg.graph, nullptr, nullptr, 0));
+                auto [ins_it, _] = impl_->small_decode_graphs.emplace(std::move(gkey), cg);
+                git = ins_it;
+            }
+            HY_CUDA_CHECK(cudaGraphLaunch(git->second.exec, impl_->stream));
+        } else {
+            launch_decode_step_dispatch(1, impl_->fi_ws, dplan);
+        }
+
+        HY_CUDA_CHECK(cudaMemcpyAsync(impl_->h_best_id, impl_->act_best_id, sizeof(int32_t), cudaMemcpyDeviceToHost, impl_->stream));
+        HY_CUDA_CHECK(cudaStreamSynchronize(impl_->stream));
+
+        auto td_end = std::chrono::steady_clock::now();
+        out_next_tokens.assign(impl_->h_best_id, impl_->h_best_id + 1);
+        if (opt_profile) {
+            opt_profile->host_h2d_ms = std::chrono::duration<double, std::milli>(td_gpu0 - td0).count();
+            opt_profile->gpu_ms = std::chrono::duration<double, std::milli>(td_end - td_gpu0).count();
+            opt_profile->total_ms = std::chrono::duration<double, std::milli>(td_end - td0).count();
+        }
+    }
+
+    void decode_step_large_batch(
+        const anon::DecodeBatch& batch,
+        std::vector<int32_t>& out_next_tokens,
+        anon::StepProfile* opt_profile) {
         auto td0 = std::chrono::steady_clock::now();
         HY_CUDA_CHECK(cudaSetDevice(impl_->cfg.device_id));
 

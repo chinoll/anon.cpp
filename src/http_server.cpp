@@ -395,6 +395,21 @@ HttpResponse HttpServer::handle_health() const {
         }
         j.set("hardware_warnings", std::move(hw_arr));
     }
+    if (!pm.pipeline_routes.empty()) {
+        JsonValue pr_arr = JsonValue::make_array();
+        for (const auto& pr : pm.pipeline_routes) {
+            JsonValue o = JsonValue::make_object();
+            o.set("name", JsonValue::make_string(pr.name));
+            o.set("min_batch", JsonValue::make_int(pr.min_batch));
+            o.set("max_batch", JsonValue::make_int(pr.max_batch));
+            o.set("prefill_batches", JsonValue::make_int(pr.prefill_batches));
+            o.set("prefill_tokens", JsonValue::make_int(pr.prefill_tokens));
+            o.set("decode_steps", JsonValue::make_int(pr.decode_steps));
+            o.set("decode_tokens", JsonValue::make_int(pr.decode_tokens));
+            pr_arr.push(std::move(o));
+        }
+        j.set("pipeline_routes", std::move(pr_arr));
+    }
     HttpResponse r;
     r.body = j.dump();
     return r;
@@ -417,6 +432,20 @@ HttpResponse HttpServer::handle_metrics() const {
         << "anon_prefill_tps " << pm.aggregate_prefill_tps << "\n"
         << "# TYPE anon_decode_tps gauge\n"
         << "anon_decode_tps " << pm.aggregate_decode_tps << "\n";
+    if (!pm.pipeline_routes.empty()) {
+        oss << "# TYPE anon_pipeline_decode_steps counter\n";
+        for (const auto& pr : pm.pipeline_routes) {
+            oss << "anon_pipeline_decode_steps{pipeline=\"" << pr.name << "\"} " << pr.decode_steps << "\n";
+        }
+        oss << "# TYPE anon_pipeline_decode_tokens_total counter\n";
+        for (const auto& pr : pm.pipeline_routes) {
+            oss << "anon_pipeline_decode_tokens_total{pipeline=\"" << pr.name << "\"} " << pr.decode_tokens << "\n";
+        }
+        oss << "# TYPE anon_pipeline_prefill_batches counter\n";
+        for (const auto& pr : pm.pipeline_routes) {
+            oss << "anon_pipeline_prefill_batches{pipeline=\"" << pr.name << "\"} " << pr.prefill_batches << "\n";
+        }
+    }
     HttpResponse r;
     r.content_type = "text/plain; version=0.0.4; charset=utf-8";
     r.body = oss.str();

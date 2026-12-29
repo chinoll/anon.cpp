@@ -1,6 +1,7 @@
 #pragma once
 
 #include "anon/backend.hpp"
+#include "anon/batch_router.hpp"
 #include "anon/config.hpp"
 #include "anon/kv_cache.hpp"
 #include "anon/tokenizer.hpp"
@@ -98,6 +99,19 @@ public:
 
 using SchedulerPolicyFactoryFn = std::function<std::unique_ptr<ISchedulerPolicy>()>;
 
+// Per-batch-range pipeline telemetry (populated when backend registers BatchPipelineRoutes)
+struct PipelineRouteMetrics {
+    std::string name;
+    int min_batch = 1;
+    int max_batch = 0; // <= 0 means unbounded
+    int64_t prefill_batches = 0;
+    int64_t prefill_tokens = 0;
+    int64_t decode_steps = 0;
+    int64_t decode_tokens = 0;
+    double prefill_sec = 0.0;
+    double decode_sec = 0.0;
+};
+
 // Strictly separated Prefill / Decode / Pipeline Metrics
 struct RuntimeMetrics {
     int64_t queued_requests = 0;
@@ -117,6 +131,8 @@ struct RuntimeMetrics {
     double total_prefill_sec = 0.0;
     double total_decode_sec = 0.0;
     double sum_active_slots_over_steps = 0.0;
+
+    std::vector<PipelineRouteMetrics> pipeline_routes;
 
     double prefill_tps() const {
         return total_prefill_sec > 1e-9 ? (double)total_prefill_tokens / total_prefill_sec : 0.0;
@@ -200,6 +216,7 @@ private:
 
     ModelCapabilities caps_;
     std::string hardware_warning_;
+    BatchPipelineRouter batch_router_;
     PagedKvManager kv_mgr_;
     SlotManager slot_mgr_;
     std::vector<int> decode_buckets_;

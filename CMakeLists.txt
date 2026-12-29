@@ -14,6 +14,7 @@ set(ANON_SOURCES
     src/tokenizer.cpp
     src/media.cpp
     src/cuda_runtime.cpp
+    src/batch_router.cpp
     src/kv_cache.cpp
     src/scheduler.cpp
     src/multi_gpu_pool.cpp

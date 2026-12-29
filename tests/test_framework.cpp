@@ -1,3 +1,4 @@
+#include "anon/batch_router.hpp"
 #include "anon/c_api.h"
 #include "anon/config.hpp"
 #include "anon/cuda_runtime.hpp"
@@ -1062,6 +1063,284 @@ void test_zero_preemption_kv_reservation() {
     std::cout << "[PASS] test_zero_preemption_kv_reservation (20x 2x257/512 + 2x256/512 + shared-prefix + early-EOS + fail-fast)\n";
 }
 
+void test_batch_pipeline_routing() {
+    // 1. Validation unit tests on BatchPipelineRouter
+    {
+        auto dummy_dec = [](const DecodeBatch&, std::vector<int32_t>&, StepProfile*) {};
+
+        // 1a. Overlapping intervals must be rejected
+        bool threw = false;
+        try {
+            BatchPipelineRouter r;
+            r.configure({
+                {"a", 1, 4, BatchMatchMode::ActiveBatch, dummy_dec, nullptr, nullptr, nullptr},
+                {"b", 4, 8, BatchMatchMode::ActiveBatch, dummy_dec, nullptr, nullptr, nullptr},
+            }, 16);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+
+        // 1b. Invalid bounds (min < 1 or max < min)
+        threw = false;
+        try {
+            BatchPipelineRouter r;
+            r.configure({{"bad", 5, 3, BatchMatchMode::ActiveBatch, dummy_dec, nullptr, nullptr, nullptr}}, 16);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+
+        // 1c. Mixed BatchMatchMode across decode routes
+        threw = false;
+        try {
+            BatchPipelineRouter r;
+            r.configure({
+                {"a", 1, 2, BatchMatchMode::ActiveBatch, dummy_dec, nullptr, nullptr, nullptr},
+                {"b", 3, 0, BatchMatchMode::BucketBatch, dummy_dec, nullptr, nullptr, nullptr},
+            }, 16);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+
+        // 1d. BucketBatch match mode + gap fallback
+        BatchPipelineRouter r;
+        r.configure({
+            {"b1", 1, 1, BatchMatchMode::BucketBatch, dummy_dec, nullptr, nullptr, nullptr},
+            {"b4_8", 4, 8, BatchMatchMode::BucketBatch, dummy_dec, nullptr, nullptr, nullptr},
+        }, 16);
+        DecodeBatch db;
+        db.active_batch = 3;
+        db.bucket_batch = 4;
+        CHECK(r.resolve_decode(db) == 1);
+        db.active_batch = 2;
+        db.bucket_batch = 2;
+        CHECK(r.resolve_decode(db) == -1); // Gap falls back to default decode_step
+
+        // 1e. Binary-search path (>16 routes) + prefill CompactRange lookup
+        std::vector<BatchPipelineRoute> many;
+        for (int k = 0; k < 24; ++k) {
+            int lo = k * 4 + 1;
+            int hi = k * 4 + 3; // leaves gap at multiples of 4
+            many.push_back({"p" + std::to_string(k), lo, hi, BatchMatchMode::ActiveBatch,
+                            dummy_dec,
+                            [](const PrefillBatch&, std::vector<int32_t>&, StepProfile*) {},
+                            nullptr, nullptr});
+        }
+        BatchPipelineRouter r_many;
+        r_many.configure(std::move(many), 64);
+        PrefillBatch pb_probe;
+        pb_probe.items.resize(1); // key=1 -> p0
+        CHECK(r_many.resolve_prefill(pb_probe) == 0);
+        pb_probe.items.resize(4); // key=4 -> gap -> -1
+        CHECK(r_many.resolve_prefill(pb_probe) == -1);
+        pb_probe.items.resize(95); // key=95 -> p23 ([93, 95])
+        CHECK(r_many.resolve_prefill(pb_probe) == 23);
+        db.active_batch = 94; // > max_slots(64) overflow -> binary search hits p23
+        CHECK(r_many.resolve_decode(db) == 23);
+        db.active_batch = 96; // gap -> -1
+        CHECK(r_many.resolve_decode(db) == -1);
+    }
+
+    // 2. Single shared-weight backend registering 3 batch-range pipelines (small [1,1], mid [2,4], large [5,inf])
+    {
+        struct MultiRangeBackend final : public IModelBackend {
+            std::vector<int> small_warm, mid_warm, large_warm;
+            std::atomic<int> small_dec{0}, mid_dec{0}, large_dec{0}, fallback_dec{0};
+            std::atomic<int> small_pre{0}, large_pre{0};
+
+            ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+                ModelCapabilities c;
+                c.model_name = "multi-range-mock";
+                c.vocab_size = 64;
+                c.max_seq_len = rt.max_seq_len;
+                c.max_slots = rt.max_batch_size;
+                c.kv_management = KvManagement::BackendManaged;
+                return c;
+            }
+            std::vector<BatchPipelineRoute> register_batch_pipelines() override {
+                return {
+                    {"small", 1, 1, BatchMatchMode::ActiveBatch,
+                     [this](const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) {
+                         CHECK(b.active_batch == 1);
+                         ++small_dec;
+                         out.assign(1, 11);
+                     },
+                     [this](const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) {
+                         CHECK(b.items.size() == 1);
+                         ++small_pre;
+                         out.assign(1, 11);
+                     },
+                     [this](const std::vector<int>& bkts) { small_warm = bkts; }},
+                    {"mid", 2, 4, BatchMatchMode::ActiveBatch,
+                     [this](const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) {
+                         CHECK(b.active_batch >= 2 && b.active_batch <= 4);
+                         ++mid_dec;
+                         out.assign(static_cast<size_t>(b.active_batch), 22);
+                     },
+                     nullptr,
+                     [this](const std::vector<int>& bkts) { mid_warm = bkts; }},
+                    {"large", 5, 0, BatchMatchMode::ActiveBatch,
+                     [this](const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) {
+                         CHECK(b.active_batch >= 5);
+                         ++large_dec;
+                         out.assign(static_cast<size_t>(b.active_batch), 33);
+                     },
+                     [this](const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) {
+                         CHECK(b.items.size() >= 5);
+                         ++large_pre;
+                         out.assign(b.items.size(), 33);
+                     },
+                     [this](const std::vector<int>& bkts) { large_warm = bkts; }},
+                };
+            }
+            void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+                out.assign(b.items.size(), 22);
+            }
+            void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+                ++fallback_dec;
+                out.assign(static_cast<size_t>(b.active_batch), 99);
+            }
+        };
+
+        ModelConfig mcfg;
+        RuntimeConfig rt;
+        rt.max_batch_size = 8;
+        rt.max_seq_len = 64;
+        rt.graph_buckets = {1, 2, 4, 8};
+
+        auto be = std::make_unique<MultiRangeBackend>();
+        auto* be_ptr = be.get();
+        InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+
+        // Verify exact bucket partitioning on warmup
+        CHECK((be_ptr->small_warm == std::vector<int>{1}));
+        CHECK((be_ptr->mid_warm == std::vector<int>{2, 4}));
+        CHECK((be_ptr->large_warm == std::vector<int>{8}));
+
+        runtime.start();
+
+        // 2a. B=1 hits "small" only (token 11)
+        {
+            GenerationRequest r;
+            r.prompt_tokens = {1, 2, 3};
+            r.params.max_new_tokens = 4;
+            auto res = runtime.generate_sync(std::move(r));
+            CHECK(res.output_tokens == std::vector<int32_t>({11, 11, 11, 11}));
+            CHECK(be_ptr->small_pre.load() == 1 && be_ptr->small_dec.load() == 3);
+            CHECK(be_ptr->mid_dec.load() == 0 && be_ptr->large_dec.load() == 0);
+        }
+
+        // 2b. B=6 with staggered lengths (2, 2, 4, 4, 6, 6) transitions large (6) -> mid (4) -> mid (2)!
+        {
+            std::vector<GenerationRequest> reqs(6);
+            int lens[6] = {2, 2, 4, 4, 6, 6};
+            for (int i = 0; i < 6; ++i) {
+                reqs[i].prompt_tokens = {1, 2, 3};
+                reqs[i].params.max_new_tokens = lens[i];
+            }
+            auto res = runtime.generate_batch(std::move(reqs));
+            CHECK(res.size() == 6);
+            for (int i = 0; i < 6; ++i) {
+                CHECK(res[i].completion_tokens == lens[i]);
+            }
+            // Longest sequences started on large (33) and transitioned to mid (22) as batch shrank!
+            CHECK(res[4].output_tokens.front() == 33 && res[4].output_tokens.back() == 22);
+            CHECK(be_ptr->large_pre.load() == 1 && be_ptr->large_dec.load() >= 1);
+            CHECK(be_ptr->mid_dec.load() >= 2 && be_ptr->fallback_dec.load() == 0);
+        }
+
+        auto m = runtime.metrics();
+        CHECK(m.pipeline_routes.size() == 3);
+        CHECK(m.pipeline_routes[0].name == "small" && m.pipeline_routes[0].decode_steps == 3);
+        CHECK(m.pipeline_routes[1].name == "mid" && m.pipeline_routes[1].decode_steps >= 2);
+        CHECK(m.pipeline_routes[2].name == "large" && m.pipeline_routes[2].decode_steps >= 1);
+        runtime.stop();
+    }
+
+    // 3. CompositeBatchBackend composing two separate IModelBackend classes + HttpServer /health & /metrics
+    {
+        struct TaggedBackend final : public IModelBackend {
+            int32_t emit_id = 1;
+            std::atomic<int> dec_calls{0};
+            explicit TaggedBackend(int32_t tok) : emit_id(tok) {}
+            ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+                ModelCapabilities c;
+                c.model_name = "composite-model";
+                c.vocab_size = 64;
+                c.max_seq_len = rt.max_seq_len;
+                c.max_slots = rt.max_batch_size;
+                c.kv_management = KvManagement::BackendManaged;
+                return c;
+            }
+            void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+                out.assign(b.items.size(), emit_id);
+            }
+            void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+                ++dec_calls;
+                out.assign(static_cast<size_t>(b.active_batch), emit_id);
+            }
+        };
+
+        RuntimeConfig rt;
+        rt.model_name = "composite-model";
+        rt.gpu_ids = {0};
+        rt.max_batch_size = 8;
+        rt.max_seq_len = 64;
+
+        EnginePool pool(rt, []() -> std::unique_ptr<IModelBackend> {
+            auto comp = std::make_unique<CompositeBatchBackend>();
+            comp->add_range("small_be", 1, 2, std::make_unique<TaggedBackend>(10));
+            comp->add_range("large_be", 3, 0, std::make_unique<TaggedBackend>(20));
+            return comp;
+        });
+        pool.start();
+
+        // Single request -> small_be (token 10)
+        {
+            GenerationRequest r;
+            r.prompt_tokens = {1, 2};
+            r.params.max_new_tokens = 3;
+            auto res = pool.generate_tokens_sync(std::move(r));
+            CHECK(res.output_tokens == std::vector<int32_t>({10, 10, 10}));
+        }
+        // Batch of 4 -> large_be (token 20)
+        {
+            std::vector<GenerationRequest> reqs(4);
+            for (auto& r : reqs) {
+                r.prompt_tokens = {1, 2};
+                r.params.max_new_tokens = 3;
+            }
+            auto res = pool.generate_requests_batch(std::move(reqs));
+            for (const auto& r : res) CHECK(r.output_tokens == std::vector<int32_t>({20, 20, 20}));
+        }
+
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        HttpServer srv(pool, hcfg);
+        int port = srv.start();
+        CHECK(port > 0);
+        {
+            std::string rh = http_request_raw(port, build_http("GET", "/health"));
+            CHECK(rh.find("200 OK") != std::string::npos);
+            JsonValue hj = parse_json_str(http_body(rh));
+            CHECK(hj.at("pipeline_routes").aval.size() == 2);
+            CHECK(hj.at("pipeline_routes").aval[0].at("name").sval == "small_be");
+            CHECK(hj.at("pipeline_routes").aval[1].at("name").sval == "large_be");
+
+            std::string rm = http_request_raw(port, build_http("GET", "/metrics"));
+            CHECK(rm.find("anon_pipeline_decode_steps{pipeline=\"small_be\"} 2") != std::string::npos);
+            CHECK(rm.find("anon_pipeline_decode_steps{pipeline=\"large_be\"} 2") != std::string::npos);
+        }
+        srv.stop();
+        pool.stop();
+    }
+
+    std::cout << "[PASS] test_batch_pipeline_routing (validation + 3-tier range dispatch + dynamic shrink + CompositeBatchBackend + /health & /metrics)\n";
+}
+
 #ifdef ANON_ENABLE_CUDA
 void test_cuda_runtime_module() {
     int count = 0;
@@ -1140,6 +1419,7 @@ int main(int argc, char** argv) {
         test_extensibility_hooks(argv[1], tmp_dir);
         test_hardware_detector();
         test_zero_preemption_kv_reservation();
+        test_batch_pipeline_routing();
 #ifdef ANON_ENABLE_CUDA
         test_cuda_runtime_module();
 #endif

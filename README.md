@@ -21,7 +21,7 @@ When writing custom C++/CUDA inference kernels for a specific model (e.g., exper
 
 **`anon.cpp` draws a clean boundary:**
 
-- **What's included**: a zero-heavy-dependency Linux C++20 serving host — HTTP/1.1 & raw-binary endpoints, dual-family tokenizers, zero-copy weight container, continuous batching with paged KV / slot scheduling, multi-GPU engine pool, an automatic **backend target hardware / CUDA / driver verifier** (emits a clear warning at load time on mismatch), an Arrow-friendly C ABI (for zero-copy offline batching from Python/Rust/Go), and an optional CUDA runtime toolkit (`ScratchArena`, `OneShotMetadataDMA`, `BucketedGraphCache`, `CuBlasLtPlanCache`, etc.).
+- **What's included**: a zero-heavy-dependency Linux C++20 serving host — HTTP/1.1 & raw-binary endpoints, dual-family tokenizers, zero-copy weight container, continuous batching with paged KV / slot scheduling, `O(1)` **batch-size range pipeline routing** (`register_batch_pipelines` / `CompositeBatchBackend`), multi-GPU engine pool, an automatic **backend target hardware / CUDA / driver verifier** (emits a clear warning at load time on mismatch), an Arrow-friendly C ABI (for zero-copy offline batching from Python/Rust/Go), and an optional CUDA runtime toolkit (`ScratchArena`, `OneShotMetadataDMA`, `BucketedGraphCache`, `CuBlasLtPlanCache`, etc.).
 - **What's NOT included**:
   - **Zero built-in model inference backends in core** — all model execution is dynamically loaded from external `.so` plugins (`IModelBackend`);
   - **No OpenAI compatibility layer or Base64 image encoding in the core hot path** — attach external protocols via `IProtocolAdapter` only when needed.
@@ -101,6 +101,16 @@ public:
     // anon.cpp automatically emits a WARNING if loaded on mismatched hardware.
     anon::HardwareTarget target_hardware() const override {
         return {"sm_120a", "RTX 5090", 0, -1, 170, 32, "12.8", "570.0"};
+    }
+
+    // Optional: register distinct Decode/Prefill pipelines (or sub-backends) per [min_batch, max_batch] range.
+    std::vector<anon::BatchPipelineRoute> register_batch_pipelines() override {
+        return {
+            {"small_batch", 1, 1, anon::BatchMatchMode::ActiveBatch,
+             [this](const auto& b, auto& out, auto* p) { decode_small_batch(b, out, p); }},
+            {"large_batch", 2, 0, anon::BatchMatchMode::ActiveBatch,
+             [this](const auto& b, auto& out, auto* p) { decode_large_batch(b, out, p); }},
+        };
     }
 
     anon::ModelCapabilities init(int device_id, const anon::ModelConfig& mcfg,

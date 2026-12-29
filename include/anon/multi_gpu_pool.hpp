@@ -26,6 +26,7 @@ struct PoolMetrics {
     double aggregate_prefill_tps = 0.0;
     double aggregate_decode_tps = 0.0;
     std::vector<std::string> hardware_warnings;
+    std::vector<PipelineRouteMetrics> pipeline_routes;
 };
 
 // Optional extension hooks injected into EnginePool (all optional; nullptr -> built-in defaults)

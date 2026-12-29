@@ -142,7 +142,23 @@ InferenceRuntime::InferenceRuntime(
         }
     }
 
+    auto routes = backend_->register_batch_pipelines();
+    if (!routes.empty()) {
+        batch_router_.configure(std::move(routes), caps_.max_slots);
+        metrics_.pipeline_routes.reserve(batch_router_.num_routes());
+        for (const auto& r : batch_router_.routes()) {
+            PipelineRouteMetrics pm;
+            pm.name = r.name;
+            pm.min_batch = r.min_batch;
+            pm.max_batch = r.max_batch;
+            metrics_.pipeline_routes.push_back(std::move(pm));
+        }
+    }
+
     backend_->warmup(decode_buckets_);
+    if (!batch_router_.empty()) {
+        batch_router_.warmup_routes(decode_buckets_);
+    }
 
     metrics_.max_slots = caps_.max_slots;
     metrics_.total_kv_pages = uses_framework_kv() ? caps_.num_kv_pages : 0;
@@ -699,8 +715,13 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
     if (pb.items.empty()) return false;
 
     next_tokens_buf_.clear();
+    const int prefill_rid = batch_router_.resolve_prefill(pb);
     auto t0 = std::chrono::steady_clock::now();
-    backend_->prefill(pb, next_tokens_buf_, nullptr);
+    if (prefill_rid >= 0) {
+        batch_router_.dispatch_prefill(prefill_rid, pb, next_tokens_buf_, nullptr);
+    } else {
+        backend_->prefill(pb, next_tokens_buf_, nullptr);
+    }
     double prefill_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     {
@@ -708,6 +729,12 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
         ++metrics_.prefill_batches;
         metrics_.total_prefill_tokens += pb.total_tokens;
         metrics_.total_prefill_sec += prefill_sec;
+        if (prefill_rid >= 0 && prefill_rid < static_cast<int>(metrics_.pipeline_routes.size())) {
+            auto& pr = metrics_.pipeline_routes[static_cast<size_t>(prefill_rid)];
+            ++pr.prefill_batches;
+            pr.prefill_tokens += pb.total_tokens;
+            pr.prefill_sec += prefill_sec;
+        }
         metrics_.active_slots = slot_mgr_.active_count();
         metrics_.free_kv_pages = uses_framework_kv() ? kv_mgr_.available_pages() : 0;
     }
@@ -807,8 +834,13 @@ void InferenceRuntime::run_one_decode_step() {
     }
 
     next_tokens_buf_.clear();
+    const int decode_rid = batch_router_.resolve_decode(db);
     auto t0 = std::chrono::steady_clock::now();
-    backend_->decode_step(db, next_tokens_buf_, nullptr);
+    if (decode_rid >= 0) {
+        batch_router_.dispatch_decode(decode_rid, db, next_tokens_buf_, nullptr);
+    } else {
+        backend_->decode_step(db, next_tokens_buf_, nullptr);
+    }
     double dec_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     {
@@ -816,6 +848,12 @@ void InferenceRuntime::run_one_decode_step() {
         ++metrics_.decode_steps;
         metrics_.total_decode_tokens += active_b;
         metrics_.total_decode_sec += dec_sec;
+        if (decode_rid >= 0 && decode_rid < static_cast<int>(metrics_.pipeline_routes.size())) {
+            auto& pr = metrics_.pipeline_routes[static_cast<size_t>(decode_rid)];
+            ++pr.decode_steps;
+            pr.decode_tokens += active_b;
+            pr.decode_sec += dec_sec;
+        }
         metrics_.sum_active_slots_over_steps += static_cast<double>(active_b);
         metrics_.free_kv_pages = use_kv ? kv_mgr_.available_pages() : 0;
     }

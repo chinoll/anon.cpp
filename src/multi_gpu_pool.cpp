@@ -270,6 +270,20 @@ PoolMetrics EnginePool::metrics() const {
         if (!w->hardware_warning().empty()) {
             pm.hardware_warnings.push_back(w->hardware_warning());
         }
+        if (!m.pipeline_routes.empty()) {
+            if (pm.pipeline_routes.empty()) {
+                pm.pipeline_routes = m.pipeline_routes;
+            } else if (pm.pipeline_routes.size() == m.pipeline_routes.size()) {
+                for (size_t i = 0; i < m.pipeline_routes.size(); ++i) {
+                    pm.pipeline_routes[i].prefill_batches += m.pipeline_routes[i].prefill_batches;
+                    pm.pipeline_routes[i].prefill_tokens  += m.pipeline_routes[i].prefill_tokens;
+                    pm.pipeline_routes[i].decode_steps    += m.pipeline_routes[i].decode_steps;
+                    pm.pipeline_routes[i].decode_tokens   += m.pipeline_routes[i].decode_tokens;
+                    pm.pipeline_routes[i].prefill_sec     += m.pipeline_routes[i].prefill_sec;
+                    pm.pipeline_routes[i].decode_sec      += m.pipeline_routes[i].decode_sec;
+                }
+            }
+        }
         pm.per_worker.push_back(m);
     }
     return pm;
