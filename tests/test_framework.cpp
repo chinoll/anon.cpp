@@ -1,0 +1,976 @@
+#include "anon/c_api.h"
+#include "anon/config.hpp"
+#include "anon/cuda_runtime.hpp"
+#include "anon/http_server.hpp"
+#include "anon/json.hpp"
+#include "anon/kv_cache.hpp"
+#include "anon/media.hpp"
+#include "anon/multi_gpu_pool.hpp"
+#include "anon/plugin_loader.hpp"
+#include "anon/tokenizer.hpp"
+#include "anon/weights.hpp"
+
+#include <algorithm>
+#include <arpa/inet.h>
+#include <atomic>
+#include <cassert>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <netinet/in.h>
+#include <sstream>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+using namespace anon;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " -> " #cond << "\n"; \
+        std::exit(1); \
+    } \
+} while (0)
+
+namespace {
+
+// Minimal valid 1x1 red PNG (69 bytes, pure binary — tests real libpng16 dlopen!)
+const uint8_t kTinyRedPng[] = {
+    0x89,0x50,0x4E,0x47,0x0D,0x0A,0x1A,0x0A,0x00,0x00,0x00,0x0D,0x49,0x48,0x44,0x52,
+    0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x01,0x08,0x02,0x00,0x00,0x00,0x90,0x77,0x53,
+    0xDE,0x00,0x00,0x00,0x0C,0x49,0x44,0x41,0x54,0x08,0xD7,0x63,0xF8,0xCF,0xC0,0x00,
+    0x00,0x03,0x01,0x01,0x00,0x18,0xDD,0x8D,0xB0,0x00,0x00,0x00,0x00,0x49,0x45,0x4E,
+    0x44,0xAE,0x42,0x60,0x82
+};
+
+void write_safetensors(const std::string& path,
+                       const std::vector<std::tuple<std::string, std::string, std::vector<int64_t>, std::vector<uint8_t>>>& tensors) {
+    JsonValue hdr = JsonValue::make_object();
+    size_t cur = 0;
+    for (const auto& t : tensors) {
+        const auto& [name, dtype, shape, data] = t;
+        JsonValue entry = JsonValue::make_object();
+        entry.set("dtype", JsonValue::make_string(dtype));
+        JsonValue jshape = JsonValue::make_array();
+        for (int64_t d : shape) jshape.push(JsonValue::make_int(d));
+        entry.set("shape", std::move(jshape));
+        JsonValue offs = JsonValue::make_array();
+        offs.push(JsonValue::make_int(static_cast<int64_t>(cur)));
+        offs.push(JsonValue::make_int(static_cast<int64_t>(cur + data.size())));
+        entry.set("data_offsets", std::move(offs));
+        hdr.set(name, std::move(entry));
+        cur += data.size();
+    }
+    std::string hstr = hdr.dump();
+    uint64_t hlen = hstr.size();
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(&hlen), 8);
+    ofs.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+    for (const auto& t : tensors) {
+        const auto& data = std::get<3>(t);
+        if (!data.empty()) ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    }
+}
+
+std::string http_request_raw(int port, const std::string& raw_req) {
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    size_t sent = 0;
+    while (sent < raw_req.size()) {
+        ssize_t n = ::send(fd, raw_req.data() + sent, raw_req.size() - sent, 0);
+        CHECK(n > 0);
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string resp;
+    char buf[4096];
+    while (true) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    return resp;
+}
+
+std::string build_http(const std::string& method, const std::string& path,
+                       const std::string& body = "",
+                       const std::string& content_type = "application/json",
+                       const std::vector<std::pair<std::string, std::string>>& extra_hdrs = {}) {
+    std::ostringstream oss;
+    oss << method << " " << path << " HTTP/1.1\r\n"
+        << "Host: 127.0.0.1\r\n"
+        << "Connection: close\r\n";
+    for (const auto& kv : extra_hdrs) oss << kv.first << ": " << kv.second << "\r\n";
+    if (!body.empty()) {
+        oss << "Content-Type: " << content_type << "\r\n"
+            << "Content-Length: " << body.size() << "\r\n";
+    }
+    oss << "\r\n";
+    std::string out = oss.str();
+    out.append(body.data(), body.size());
+    return out;
+}
+
+std::string http_body(const std::string& resp) {
+    size_t p = resp.find("\r\n\r\n");
+    CHECK(p != std::string::npos);
+    return resp.substr(p + 4);
+}
+
+void write_test_tokenizer_json(const std::string& path) {
+    std::vector<int> bs;
+    for (int b = '!'; b <= '~'; ++b) bs.push_back(b);
+    for (int b = 0xA1; b <= 0xAC; ++b) bs.push_back(b);
+    for (int b = 0xAE; b <= 0xFF; ++b) bs.push_back(b);
+    std::vector<int> cs = bs;
+    bool in_bs[256] = {};
+    for (int b : bs) in_bs[b] = true;
+    int n = 0;
+    for (int b = 0; b < 256; ++b) {
+        if (!in_bs[b]) { bs.push_back(b); cs.push_back(256 + n++); }
+    }
+    auto cp_to_utf8 = [](uint32_t cp) -> std::string {
+        std::string s;
+        if (cp <= 0x7F) s.push_back((char)cp);
+        else { s.push_back((char)(0xC0 | (cp >> 6))); s.push_back((char)(0x80 | (cp & 0x3F))); }
+        return s;
+    };
+
+    JsonValue vocab = JsonValue::make_object();
+    std::string b2u[256];
+    for (size_t i = 0; i < bs.size(); ++i) {
+        b2u[bs[i]] = cp_to_utf8((uint32_t)cs[i]);
+        vocab.set(b2u[bs[i]], JsonValue::make_int(static_cast<int64_t>(bs[i])));
+    }
+    vocab.set("he", JsonValue::make_int(256));
+    vocab.set("ll", JsonValue::make_int(257));
+    vocab.set("hello", JsonValue::make_int(258));
+    vocab.set(b2u[0xE4] + b2u[0xB8], JsonValue::make_int(259)); // First 2 bytes of "中"
+
+    JsonValue merges = JsonValue::make_array();
+    merges.push(JsonValue::make_string("h e"));
+    merges.push(JsonValue::make_string("l l"));
+    merges.push(JsonValue::make_string(b2u[0xE4] + " " + b2u[0xB8]));
+
+    JsonValue model = JsonValue::make_object();
+    model.set("type", JsonValue::make_string("BPE"));
+    model.set("vocab", std::move(vocab));
+    model.set("merges", std::move(merges));
+
+    JsonValue added = JsonValue::make_array();
+    auto add_sp = [&](int id, const std::string& content) {
+        JsonValue t = JsonValue::make_object();
+        t.set("id", JsonValue::make_int(id));
+        t.set("content", JsonValue::make_string(content));
+        t.set("special", JsonValue::make_bool(true));
+        added.push(std::move(t));
+    };
+    add_sp(300, "<|im_start|>");
+    add_sp(301, "<|im_end|>");
+    add_sp(302, "<|endoftext|>");
+
+    JsonValue root = JsonValue::make_object();
+    root.set("model", std::move(model));
+    root.set("added_tokens", std::move(added));
+
+    std::ofstream ofs(path);
+    ofs << root.dump();
+}
+
+void test_json() {
+    std::string src = R"({"msg":"hello\n\"world\" \u4e2d\u6587 \ud83d\ude00","arr":[1,2.5,true,null]})";
+    JsonValue v = parse_json_str(src);
+    CHECK(v.at("msg").sval == "hello\n\"world\" 中文 😀");
+    CHECK(v.at("arr").aval.size() == 4);
+    JsonValue v2 = parse_json_str(v.dump());
+    CHECK(v2.at("msg").sval == v.at("msg").sval);
+    std::cout << "[PASS] test_json\n";
+}
+
+void test_weights_and_config(const fs::path& tmp_dir) {
+    fs::create_directories(tmp_dir);
+    {
+        std::ofstream ofs(tmp_dir / "config.json");
+        ofs << R"({
+            "model_type": "qwen3_5_moe",
+            "text_config": {
+                "hidden_size": 2048, "num_hidden_layers": 40,
+                "num_attention_heads": 16, "num_key_value_heads": 2,
+                "head_dim": 256, "vocab_size": 303, "eos_token_id": [301, 302]
+            }
+        })";
+    }
+    ModelConfig mc = ModelConfig::load_from_dir(tmp_dir.string());
+    CHECK(mc.hidden_size == 2048 && mc.num_hidden_layers == 40 && mc.eos_token_ids.size() == 2);
+
+    float f_val = 42.5f;
+    std::vector<uint8_t> b_f32(4); std::memcpy(b_f32.data(), &f_val, 4);
+    std::vector<uint8_t> b_u8 = {1, 2, 3, 4, 5, 6, 7, 8};
+
+    write_safetensors((tmp_dir / "model-00001-of-00002.safetensors").string(), {{"layer0.scale", "F32", {1}, b_f32}});
+    write_safetensors((tmp_dir / "model-00002-of-00002.safetensors").string(), {{"layer1.weight", "U8", {2, 4}, b_u8}});
+    {
+        std::ofstream ofs(tmp_dir / "model.safetensors.index.json");
+        ofs << R"({"weight_map":{"layer0.scale":"model-00001-of-00002.safetensors","layer1.weight":"model-00002-of-00002.safetensors"}})";
+    }
+
+    WeightStore ws;
+    ws.open_safetensors(tmp_dir.string());
+    CHECK(ws.safetensors().num_shards() == 2);
+    CHECK(std::fabs(ws.read_scalar_f32("layer0.scale") - 42.5f) < 1e-6f);
+    CHECK(ws.read_bytes("layer1.weight") == b_u8);
+
+    PackedWeightWriter writer;
+    writer.add_tensor({"layer0.scale", TensorDType::FP32, {1}, b_f32.data(), b_f32.size()});
+    writer.add_tensor({"layer1.weight", TensorDType::UINT8, {2, 4}, b_u8.data(), b_u8.size()});
+    std::string bin_path = (tmp_dir / "packed.tbin").string();
+    writer.write_file(bin_path);
+
+    WeightStore ws_bin;
+    ws_bin.open_packed(bin_path);
+    std::vector<uint8_t> arena(ws_bin.packed().total_arena_bytes(), 0);
+    std::unordered_map<std::string, float> scalars;
+    ws_bin.packed().stream_all([&](size_t off, const void* src, size_t n) {
+        std::memcpy(arena.data() + off, src, n);
+    }, 4096, &scalars);
+    CHECK(std::fabs(scalars.at("layer0.scale") - 42.5f) < 1e-6f);
+    CHECK(ws_bin.read_bytes("layer1.weight") == b_u8);
+
+    std::cout << "[PASS] test_weights_and_config (multi-shard safetensors + .tbin arena)\n";
+}
+
+void test_tokenizer_and_raw_media(const fs::path& tmp_dir) {
+    std::string tok_path = (tmp_dir / "tokenizer.json").string();
+    write_test_tokenizer_json(tok_path);
+
+    BpeTokenizer tok;
+    tok.load_from_file(tok_path);
+    std::string sample = "<|im_start|>user\nhello 中文<|im_end|>";
+    auto ids = tok.encode(sample, true);
+    CHECK(!ids.empty() && ids.front() == 300 && ids.back() == 301);
+    CHECK(tok.decode(ids, true) == "user\nhello 中文");
+    CHECK(tok.encode_batch({sample, "hello", "中文"}, 3, true)[0] == ids);
+
+    StreamingDetokenizer sdet(&tok, true);
+    CHECK(sdet.push(259).empty());
+    CHECK(sdet.push(0xAD) == "中");
+
+    // Test real PNG binary decoding via libpng16 dlopen (zero Base64!)
+    std::string png_path = (tmp_dir / "red_1x1.png").string();
+    {
+        std::ofstream ofs(png_path, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(kTinyRedPng), sizeof(kTinyRedPng));
+    }
+    MediaLoader ml;
+    DecodedImage img = ml.load_file(png_path);
+    CHECK(img.width == 1 && img.height == 1 && img.rgb.size() == 3);
+    CHECK(img.rgb[0] == 255 && img.rgb[1] == 0 && img.rgb[2] == 0);
+
+    std::cout << "[PASS] test_tokenizer_and_raw_media (BPE + split-UTF8 + real libpng16 raw bytes)\n";
+}
+
+void test_kv_cache_and_slots() {
+    PagedKvManager kv;
+    kv.init(32, 4);
+    auto pfx_pages = kv.alloc_pages(2);
+    kv.register_prefix_pages({10, 11, 12, 13, 14, 15, 16, 17}, pfx_pages);
+    CHECK(kv.free_pages() == 30);
+
+    std::vector<int32_t> matched;
+    CHECK(kv.match_prefix({10, 11, 12, 13, 14, 15, 16, 17, 99, 100}, matched) == 8);
+    CHECK(matched == pfx_pages);
+    kv.release_sequence_pages(matched);
+    CHECK(kv.free_pages() == 30);
+
+    SlotManager sm;
+    sm.init(4);
+    int s0 = sm.acquire(), s1 = sm.acquire(), s2 = sm.acquire();
+    sm.release(s1);
+    CHECK(sm.active_count() == 2);
+    const auto& act = sm.active_slots();
+    CHECK((act[0] == s0 && act[1] == s2) || (act[0] == s2 && act[1] == s0));
+    std::cout << "[PASS] test_kv_cache_and_slots\n";
+}
+
+void test_plugin_pool_native_http_and_c_api(const std::string& plugin_so, const fs::path& tmp_dir) {
+    BackendPluginLoader loader;
+    loader.load(plugin_so);
+
+    RuntimeConfig rt;
+    rt.model_dir = tmp_dir.string();
+    rt.model_name = "native-model";
+    rt.gpu_ids = {0, 1};
+    rt.max_batch_size = 16;
+    rt.page_size = 4;
+    rt.default_max_new_tokens = 8;
+    JsonValue emit = JsonValue::make_array();
+    emit.push(JsonValue::make_int(258));
+    emit.push(JsonValue::make_int(259));
+    emit.push(JsonValue::make_int(0xAD));
+    emit.push(JsonValue::make_int(301));
+    rt.backend_options.set("emit_tokens", std::move(emit));
+
+    EnginePool pool(rt, loader.factory());
+    pool.start();
+    pool.register_shared_prefix({300, 10, 11, 12, 13, 14, 15, 16});
+
+    HttpServerConfig hcfg;
+    hcfg.host = "127.0.0.1";
+    hcfg.port = 0;
+    hcfg.io_threads = 4;
+    hcfg.api_key = "secret-key";
+
+    HttpServer server(pool, hcfg);
+    // Test user custom protocol adapter hook (`add_route`)
+    server.add_route("GET", "/custom/ping", [](const HttpRequest&) {
+        HttpResponse r;
+        r.body = R"({"pong":true})";
+        return r;
+    });
+    int port = server.start();
+    CHECK(port > 0);
+
+    // 1. /health (no auth) & auth guard on /metrics
+    {
+        std::string r = http_request_raw(port, build_http("GET", "/health"));
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(parse_json_str(http_body(r)).at("workers").as_int() == 2);
+
+        std::string r401 = http_request_raw(port, build_http("GET", "/metrics"));
+        CHECK(r401.find("401 Unauthorized") != std::string::npos);
+    }
+
+    // 2. Custom adapter route
+    {
+        std::string r = http_request_raw(port, build_http("GET", "/custom/ping", "", "application/json",
+                                                          {{"Authorization", "Bearer secret-key"}}));
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(parse_json_str(http_body(r)).at("pong").as_bool() == true);
+    }
+
+    // 3. POST /generate (sync JSON + local image_paths)
+    {
+        std::string png_path = (tmp_dir / "red_1x1.png").string();
+        std::string body = std::string(R"({"prompt":"hello","max_tokens":16,"image_paths":[")") + png_path + R"("]})";
+        std::string r = http_request_raw(port, build_http("POST", "/generate", body, "application/json",
+                                                          {{"Authorization", "Bearer secret-key"}}));
+        CHECK(r.find("200 OK") != std::string::npos);
+        JsonValue j = parse_json_str(http_body(r));
+        CHECK(j.at("text").sval == "hello中");
+        CHECK(j.at("finish_reason").sval == "stop");
+    }
+
+    // 4. POST /generate (NDJSON streaming)
+    {
+        std::string body = R"({"prompt":"stream","stream":true,"max_tokens":16})";
+        std::string r = http_request_raw(port, build_http("POST", "/generate", body, "application/json",
+                                                          {{"Authorization", "Bearer secret-key"}}));
+        CHECK(r.find("application/x-ndjson") != std::string::npos);
+        std::istringstream iss(http_body(r));
+        std::string line, assembled;
+        bool saw_done = false;
+        while (std::getline(iss, line)) {
+            if (line.empty()) continue;
+            JsonValue ev = parse_json_str(line);
+            assembled += ev.get_string("delta", "");
+            if (ev.get_bool("done", false)) saw_done = true;
+        }
+        CHECK(saw_done && assembled == "hello中");
+    }
+
+    // 5. POST /generate_bin (ZERO-Base64 raw PNG bytes directly in HTTP body!)
+    {
+        std::string raw_png(reinterpret_cast<const char*>(kTinyRedPng), sizeof(kTinyRedPng));
+        std::string r = http_request_raw(port, build_http(
+            "POST", "/generate_bin", raw_png, "application/octet-stream",
+            {{"Authorization", "Bearer secret-key"}, {"X-Prompt", "describe"}, {"X-Decode-RGB", "1"}}));
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(parse_json_str(http_body(r)).at("text").sval == "hello中");
+    }
+
+    // 6. POST /batch + GET /metrics
+    {
+        std::string r = http_request_raw(port, build_http("POST", "/batch", R"({"prompts":["a","b","c"],"max_tokens":8})",
+                                                          "application/json", {{"Authorization", "Bearer secret-key"}}));
+        CHECK(r.find("200 OK") != std::string::npos);
+        CHECK(parse_json_str(http_body(r)).at("results").aval.size() == 3);
+
+        std::string rm = http_request_raw(port, build_http("GET", "/metrics", "", "application/json",
+                                                           {{"Authorization", "Bearer secret-key"}}));
+        CHECK(rm.find("anon_decode_tps") != std::string::npos);
+    }
+
+    server.stop();
+    pool.stop();
+
+    // 7. C ABI test
+    struct Ctx { BackendPluginLoader* loader; } ctx{&loader};
+    auto c_create = [](void* ud) -> void* { return static_cast<Ctx*>(ud)->loader->factory()().release(); };
+    CHECK(anon_register_backend("test_stub_c", c_create, &ctx) == 0);
+    std::string cfg_json = std::string(R"({"model_dir":")") + tmp_dir.string() +
+                           R"(","gpu_ids":[0],"backend_options":{"emit_tokens":[258,301]}})";
+    AnonPool* cpool = anon_pool_create("test_stub_c", cfg_json.c_str());
+    CHECK(cpool != nullptr);
+
+    char* out_s = nullptr;
+    int32_t pt = 0, ct = 0;
+    CHECK(anon_pool_generate(cpool, "hello", 8, &out_s, &pt, &ct) == 0);
+    CHECK(std::string(out_s) == "hello");
+    anon_free_string(out_s);
+
+    const char* flat = "abhello";
+    int32_t in_offs[3] = {0, 2, 7};
+    int32_t* out_offs = nullptr;
+    uint8_t* out_data = nullptr;
+    int64_t out_bytes = 0;
+    CHECK(anon_pool_generate_batch_utf8(cpool, 2, in_offs, reinterpret_cast<const uint8_t*>(flat),
+                                            8, &out_offs, &out_data, &out_bytes) == 0);
+    CHECK(out_offs[0] == 0 && out_offs[1] == 5 && out_offs[2] == 10 && out_bytes == 10);
+    anon_free_buffer(out_offs);
+    anon_free_buffer(out_data);
+    anon_pool_destroy(cpool);
+
+    std::cout << "[PASS] test_plugin_pool_native_http_and_c_api (dlopen + /generate + NDJSON + raw /generate_bin + /batch + C-ABI)\n";
+}
+
+// ============================================================================
+// Extension Point Verification Suite:
+//   1. Custom ITokenizer injected via PoolExtensions
+//   2. Custom ISchedulerPolicy (strict priority admission order)
+//   3. KvManagement::BackendManaged (zero framework KV paging)
+//   4. Custom IProtocolAdapter + HttpStreamWriter (live SSE streaming over TCP)
+//   5. Custom MediaLoader decoder registration
+// ============================================================================
+class MockWordTokenizer final : public ITokenizer {
+public:
+    bool is_loaded() const override { return true; }
+    int32_t vocab_size() const override { return 100; }
+
+    std::vector<int32_t> encode(const std::string& text, bool /*parse_special*/) const override {
+        if (text == "alpha") return {10};
+        if (text == "beta") return {20};
+        if (text == "gamma") return {30};
+        return {1};
+    }
+
+    std::vector<std::vector<int32_t>> encode_batch(
+        const std::vector<std::string>& texts, int /*num_threads*/, bool parse_special) const override {
+        std::vector<std::vector<int32_t>> out;
+        out.reserve(texts.size());
+        for (const auto& t : texts) out.push_back(encode(t, parse_special));
+        return out;
+    }
+
+    std::string decode_token_raw(int32_t id, bool skip_special) const override {
+        if (id == 99) return skip_special ? "" : "<eos>";
+        if (id == 10) return "[ALPHA]";
+        if (id == 20) return "[BETA]";
+        if (id == 30) return "[GAMMA]";
+        return "[UNK]";
+    }
+
+    std::string decode(const std::vector<int32_t>& ids, bool skip_special) const override {
+        std::string s;
+        for (int32_t id : ids) s += decode_token_raw(id, skip_special);
+        return s;
+    }
+
+    int32_t token_to_id(const std::string& token) const override {
+        if (token == "<eos>") return 99;
+        return -1;
+    }
+    bool is_special_id(int32_t id) const override { return id == 99; }
+    const std::vector<int32_t>& detected_eos_ids() const override { return eos_; }
+
+private:
+    std::vector<int32_t> eos_{99};
+};
+
+class GateRecordingBackend final : public IModelBackend {
+public:
+    struct SharedState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool gate_started = false;
+        bool release_gate = false;
+        std::vector<int32_t> prefill_first_tokens;
+    };
+
+    explicit GateRecordingBackend(std::shared_ptr<SharedState> st) : st_(std::move(st)) {}
+
+    ModelCapabilities init(
+        int /*device_id*/, const ModelConfig& /*model_cfg*/,
+        const RuntimeConfig& rt_cfg, WeightStore& /*weights*/) override {
+        ModelCapabilities caps;
+        caps.model_name = "gate-backend";
+        caps.vocab_size = 100;
+        caps.max_seq_len = rt_cfg.max_seq_len;
+        caps.kv_management = KvManagement::BackendManaged;
+        caps.num_kv_pages = 0;
+        caps.max_slots = 1; // Single slot so queued requests strictly test ISchedulerPolicy ordering!
+        caps.supports_prefix_cache = false;
+        return caps;
+    }
+
+    void prefill(const PrefillBatch& batch, std::vector<int32_t>& out_next_tokens,
+                 StepProfile* /*opt_profile*/) override {
+        out_next_tokens.resize(batch.items.size());
+        for (size_t i = 0; i < batch.items.size(); ++i) {
+            int32_t first_tok = batch.items[i].num_tokens > 0 ? batch.items[i].token_ids[0] : 0;
+            {
+                std::lock_guard<std::mutex> lk(st_->mu);
+                st_->prefill_first_tokens.push_back(first_tok);
+                if (first_tok == 1) {
+                    st_->gate_started = true;
+                    st_->cv.notify_all();
+                }
+            }
+            if (first_tok == 1) {
+                std::unique_lock<std::mutex> lk(st_->mu);
+                st_->cv.wait(lk, [&]() { return st_->release_gate; });
+            }
+            out_next_tokens[i] = first_tok; // Echo prompt token, then EOS in decode_step
+        }
+    }
+
+    void decode_step(const DecodeBatch& batch, std::vector<int32_t>& out_next_tokens,
+                     StepProfile* /*opt_profile*/) override {
+        out_next_tokens.assign(static_cast<size_t>(batch.active_batch), 99); // EOS
+    }
+
+private:
+    std::shared_ptr<SharedState> st_;
+};
+
+class StrictPriorityPolicy final : public ISchedulerPolicy {
+public:
+    explicit StrictPriorityPolicy(std::shared_ptr<std::atomic<int>> admit_calls)
+        : admit_calls_(std::move(admit_calls)) {}
+
+    bool should_admit_prefill(const SchedulerStateView& state, const RuntimeConfig& /*cfg*/) const override {
+        admit_calls_->fetch_add(1, std::memory_order_relaxed);
+        return state.free_slots > 0 && state.pending_count > 0;
+    }
+
+    void order_pending(std::vector<GenerationRequest>& pending, const RuntimeConfig& /*cfg*/) const override {
+        std::stable_sort(pending.begin(), pending.end(), [](const auto& a, const auto& b) {
+            return a.priority > b.priority;
+        });
+    }
+
+private:
+    std::shared_ptr<std::atomic<int>> admit_calls_;
+};
+
+class CustomSseAdapter final : public IProtocolAdapter {
+public:
+    const char* name() const override { return "custom-sse-v1"; }
+
+    void register_routes(HttpServer& server, EnginePool& pool) override {
+        server.add_route("GET", "/ext/info", [this, &pool](const HttpRequest&) {
+            JsonValue j = JsonValue::make_object();
+            j.set("adapter", JsonValue::make_string(name()));
+            j.set("model", JsonValue::make_string(pool.model_name()));
+            HttpResponse r;
+            r.body = j.dump();
+            return r;
+        });
+
+        server.add_stream_route("POST", "/ext/sse", [&pool](const HttpRequest& req, HttpStreamWriter& writer) {
+            JsonValue body = parse_json_str(req.body);
+            std::string prompt = body.get_string("prompt", "");
+            int32_t priority = static_cast<int32_t>(body.get_int("priority", 0));
+
+            GenParams p;
+            p.max_new_tokens = static_cast<int>(body.get_int("max_tokens", 8));
+
+            if (!writer.write_headers(200, "text/event-stream; charset=utf-8",
+                                      {{"X-Protocol-Adapter", "custom-sse-v1"}})) {
+                return;
+            }
+            auto cancelled = std::make_shared<std::atomic<bool>>(false);
+            std::mutex mu;
+            std::condition_variable cv;
+            bool done = false;
+
+            pool.submit_text_async(
+                prompt, p,
+                [&](const TokenEvent& ev) {
+                    if (!ev.text_delta.empty()) {
+                        if (!writer.write_str("data: " + ev.text_delta + "\n\n")) {
+                            cancelled->store(true, std::memory_order_relaxed);
+                        }
+                    }
+                    if (ev.is_finished) {
+                        writer.write_str("data: [DONE]\n\n");
+                        std::lock_guard<std::mutex> lk(mu);
+                        done = true;
+                        cv.notify_one();
+                    }
+                },
+                cancelled, {}, {}, priority);
+
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&]() { return done; });
+        });
+    }
+};
+
+void test_extensibility_hooks(const std::string& plugin_so, const fs::path& tmp_dir) {
+    // 1. BackendManaged KV mode via dynamically loaded .so plugin (ABI v1 macro)
+    {
+        BackendPluginLoader loader;
+        loader.load(plugin_so);
+
+        RuntimeConfig rt;
+        rt.model_dir = tmp_dir.string();
+        rt.model_name = "backend-managed-model";
+        rt.gpu_ids = {0};
+        rt.max_batch_size = 8;
+        rt.backend_options.set("kv_management", JsonValue::make_string("backend_managed"));
+        JsonValue emit = JsonValue::make_array();
+        emit.push(JsonValue::make_int(258));
+        emit.push(JsonValue::make_int(301));
+        rt.backend_options.set("emit_tokens", std::move(emit));
+
+        EnginePool pool(rt, loader.backend_factory());
+        pool.start();
+        auto res = pool.generate_text_sync("hello");
+        CHECK(res.text == "hello");
+        CHECK(res.finish_reason == FinishReason::Stop);
+        auto pm = pool.metrics();
+        CHECK(pm.per_worker[0].total_kv_pages == 0 && pm.per_worker[0].free_kv_pages == 0);
+        pool.stop();
+    }
+
+    // 2. Custom ITokenizer + Custom ISchedulerPolicy + Custom IProtocolAdapter (SSE via HttpStreamWriter)
+    {
+        auto shared = std::make_shared<GateRecordingBackend::SharedState>();
+        auto admit_calls = std::make_shared<std::atomic<int>>(0);
+
+        RuntimeConfig rt;
+        rt.model_name = "ext-model";
+        rt.gpu_ids = {0};
+        rt.max_batch_size = 1;
+        rt.default_max_new_tokens = 4;
+
+        PoolExtensions ext;
+        ext.custom_tokenizer = std::make_unique<MockWordTokenizer>();
+        ext.policy_factory = [admit_calls]() {
+            return std::make_unique<StrictPriorityPolicy>(admit_calls);
+        };
+
+        EnginePool pool(rt, [shared]() { return std::make_unique<GateRecordingBackend>(shared); }, std::move(ext));
+        pool.start();
+
+        // Hold slot 0 with a gate request so next 3 requests queue up and get reordered by priority
+        std::thread gate_th([&]() {
+            auto r = pool.generate_text_sync("gate_holder");
+            CHECK(r.text == "[UNK]");
+        });
+        {
+            std::unique_lock<std::mutex> lk(shared->mu);
+            shared->cv.wait(lk, [&]() { return shared->gate_started; });
+        }
+
+        std::mutex done_mu;
+        std::condition_variable done_cv;
+        int remaining = 3;
+        std::string out_a, out_b, out_c;
+        auto submit_p = [&](const std::string& word, int32_t prio, std::string& target) {
+            pool.submit_text_async(
+                word, GenParams{4, {}, true, true, {}},
+                [&done_mu, &done_cv, &remaining, &target](const TokenEvent& ev) {
+                    target += ev.text_delta;
+                    if (ev.is_finished) {
+                        std::lock_guard<std::mutex> lk(done_mu);
+                        if (--remaining == 0) done_cv.notify_one();
+                    }
+                },
+                nullptr, {}, {}, prio);
+        };
+
+        submit_p("alpha", 10, out_a);  // lowest priority -> 3rd
+        submit_p("beta",  90, out_b);  // highest priority -> 1st
+        submit_p("gamma", 50, out_c);  // middle priority -> 2nd
+
+        // Release gate once all 3 are queued
+        {
+            std::lock_guard<std::mutex> lk(shared->mu);
+            shared->release_gate = true;
+        }
+        shared->cv.notify_all();
+
+        {
+            std::unique_lock<std::mutex> lk(done_mu);
+            done_cv.wait(lk, [&]() { return remaining == 0; });
+        }
+        gate_th.join();
+
+        CHECK(out_a == "[ALPHA]" && out_b == "[BETA]" && out_c == "[GAMMA]");
+        CHECK(admit_calls->load() >= 4);
+        {
+            std::lock_guard<std::mutex> lk(shared->mu);
+            // Order MUST be: gate(1), beta(20, prio 90), gamma(30, prio 50), alpha(10, prio 10)
+            CHECK(shared->prefill_first_tokens.size() == 4);
+            CHECK(shared->prefill_first_tokens[0] == 1);
+            CHECK(shared->prefill_first_tokens[1] == 20);
+            CHECK(shared->prefill_first_tokens[2] == 30);
+            CHECK(shared->prefill_first_tokens[3] == 10);
+        }
+
+        // Mount CustomSseAdapter onto HttpServer and verify live SSE streaming over loopback TCP!
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        hcfg.io_threads = 2;
+        HttpServer server(pool, hcfg);
+        CustomSseAdapter sse_adapter;
+        server.mount_adapter(sse_adapter);
+        int port = server.start();
+        CHECK(port > 0);
+
+        {
+            std::string r = http_request_raw(port, build_http("GET", "/ext/info"));
+            CHECK(r.find("200 OK") != std::string::npos);
+            JsonValue j = parse_json_str(http_body(r));
+            CHECK(j.at("adapter").sval == "custom-sse-v1" && j.at("model").sval == "ext-model");
+        }
+        {
+            std::string r = http_request_raw(port, build_http("POST", "/ext/sse", R"({"prompt":"beta","priority":7})"));
+            CHECK(r.find("text/event-stream") != std::string::npos);
+            CHECK(r.find("X-Protocol-Adapter: custom-sse-v1") != std::string::npos);
+            std::string body = http_body(r);
+            CHECK(body.find("data: [BETA]\n\n") != std::string::npos);
+            CHECK(body.find("data: [DONE]\n\n") != std::string::npos);
+        }
+
+        server.stop();
+        pool.stop();
+    }
+
+    // 3. Custom MediaLoader decoder hook
+    {
+        MediaLoader ml;
+        ml.register_decoder([](const uint8_t* bytes, size_t len, DecodedImage& out) -> bool {
+            if (len >= 7 && std::memcmp(bytes, "TEST", 4) == 0) {
+                out.width = 1;
+                out.height = 1;
+                out.channels = 3;
+                out.rgb = {bytes[4], bytes[5], bytes[6]};
+                return true;
+            }
+            return false;
+        });
+        const uint8_t payload[7] = {'T', 'E', 'S', 'T', 12, 34, 56};
+        DecodedImage img = ml.decode_bytes(payload, sizeof(payload));
+        CHECK(img.width == 1 && img.height == 1 && img.rgb == std::vector<uint8_t>({12, 34, 56}));
+    }
+
+    std::cout << "[PASS] test_extensibility_hooks (ITokenizer + ISchedulerPolicy + BackendManaged KV + IProtocolAdapter SSE + MediaLoader hook)\n";
+}
+
+void test_hardware_detector() {
+    // 1. SM arch string parser
+    int maj = 0, min = 0;
+    CHECK(parse_sm_arch("sm_120a", maj, min) && maj == 12 && min == 0);
+    CHECK(parse_sm_arch("SM90", maj, min) && maj == 9 && min == 0);
+    CHECK(parse_sm_arch("compute_100a", maj, min) && maj == 10 && min == 0);
+    CHECK(parse_sm_arch("8.9", maj, min) && maj == 8 && min == 9);
+    CHECK(!parse_sm_arch("cpu", maj, min));
+
+    // 2. Exact match on simulated RTX 5090 (SM120, 170 SMs, 31.36 GiB, CUDA 13.2, driver 580.65)
+    GpuDeviceInfo rtx5090;
+    rtx5090.device_id = 0;
+    rtx5090.name = "NVIDIA GeForce RTX 5090";
+    rtx5090.sm_major = 12;
+    rtx5090.sm_minor = 0;
+    rtx5090.sm_count = 170;
+    rtx5090.total_vram_bytes = static_cast<size_t>(31.36 * 1024.0 * 1024.0 * 1024.0);
+    rtx5090.cuda_runtime_version = 13020;
+    rtx5090.cuda_driver_version = 13020;
+    rtx5090.driver_version = "580.65.06";
+
+    HardwareTarget target_5090;
+    target_5090.arch = "sm_120a";
+    target_5090.device_name = "RTX 5090";
+    target_5090.min_sm_count = 170;
+    target_5090.min_vram_gb = 32;
+    target_5090.min_cuda_version = "13.0";
+    target_5090.min_driver_version = "570.0";
+
+    auto ok = check_hardware_compatibility(target_5090, rtx5090, "demo-sm120");
+    CHECK(ok.compatible && ok.mismatches.empty() && ok.warning_message.empty());
+
+    // 3. Architecture + SKU + SM + VRAM + CUDA + Driver mismatch (RTX 4090 on old CUDA 12.4 / driver 550.54)
+    GpuDeviceInfo rtx4090;
+    rtx4090.device_id = 1;
+    rtx4090.name = "NVIDIA GeForce RTX 4090";
+    rtx4090.sm_major = 8;
+    rtx4090.sm_minor = 9;
+    rtx4090.sm_count = 128;
+    rtx4090.total_vram_bytes = static_cast<size_t>(23.6 * 1024.0 * 1024.0 * 1024.0);
+    rtx4090.cuda_runtime_version = 12040;
+    rtx4090.cuda_driver_version = 12040;
+    rtx4090.driver_version = "550.54.15";
+
+    auto bad_arch = check_hardware_compatibility(target_5090, rtx4090, "demo-sm120");
+    CHECK(!bad_arch.compatible && bad_arch.mismatches.size() >= 6);
+    CHECK(bad_arch.warning_message.find("WARNING") != std::string::npos);
+    CHECK(bad_arch.warning_message.find("SEVERE PERFORMANCE DEGRADATION or RUNTIME CRASHES") != std::string::npos);
+    CHECK(bad_arch.warning_message.find("CUDA runtime 12.4 < required 13.0") != std::string::npos);
+    CHECK(bad_arch.warning_message.find("GPU driver 550.54.15 < required 570.0") != std::string::npos);
+
+    // 4. Same architecture, different SKU / fewer SMs (RTX 5080 vs RTX 5090)
+    GpuDeviceInfo rtx5080 = rtx5090;
+    rtx5080.name = "NVIDIA GeForce RTX 5080";
+    rtx5080.sm_count = 84;
+    rtx5080.total_vram_bytes = static_cast<size_t>(15.7 * 1024.0 * 1024.0 * 1024.0);
+    auto bad_sku = check_hardware_compatibility(target_5090, rtx5080, "demo-sm120");
+    CHECK(!bad_sku.compatible && bad_sku.mismatches.size() == 3);
+
+    // 5. Runtime integration: backend declaring mismatched target_hardware triggers warning before init()
+    class MismatchedHwBackend final : public IModelBackend {
+    public:
+        HardwareTarget target_hardware() const override {
+            HardwareTarget t;
+            t.arch = "sm_999a";
+            t.device_name = "Quantum-GPU-9999";
+            t.min_cuda_version = "99.0";
+            t.min_driver_version = "999.0";
+            return t;
+        }
+        ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig&, WeightStore&) override {
+            ModelCapabilities c;
+            c.model_name = "hw-mismatch-test";
+            c.vocab_size = 64;
+            c.max_slots = 4;
+            c.kv_management = KvManagement::BackendManaged;
+            return c;
+        }
+        void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.assign(b.items.size(), 1);
+        }
+        void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.assign(b.active_batch, 1);
+        }
+    };
+
+    RuntimeConfig rt;
+    rt.model_name = "hw-mismatch-test";
+    rt.gpu_ids = {0};
+    rt.max_batch_size = 4;
+    rt.max_seq_len = 32;
+    EnginePool pool(rt, []() { return std::make_unique<MismatchedHwBackend>(); });
+    auto pm = pool.metrics();
+    CHECK(pm.hardware_warnings.size() == 1);
+    CHECK(pm.hardware_warnings[0].find("sm_999a") != std::string::npos);
+    CHECK(pm.hardware_warnings[0].find("99.0") != std::string::npos);
+    CHECK(pm.hardware_warnings[0].find("999.0") != std::string::npos);
+    pool.stop();
+
+    std::cout << "[PASS] test_hardware_detector (arch/SKU/SM/VRAM/CUDA/driver mismatch warning)\n";
+}
+
+#ifdef ANON_ENABLE_CUDA
+void test_cuda_runtime_module() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+        std::cout << "[SKIP] test_cuda_runtime_module (no visible CUDA device)\n";
+        return;
+    }
+    auto info = query_gpu_info(0);
+    CHECK(info.sm_count > 0 && info.total_vram_bytes > 0);
+    set_cuda_device(0);
+
+    cudaStream_t stream = nullptr;
+    ANON_CUDA_CHECK(cudaStreamCreate(&stream));
+
+    ScratchArena arena;
+    arena.reserve(4ull * 1024 * 1024);
+    auto m = arena.mark();
+    float* p1 = arena.alloc<float>(1024);
+    CHECK(reinterpret_cast<uintptr_t>(p1) % 256 == 0);
+    arena.rewind(m);
+    CHECK(arena.alloc<float>(1024) == p1);
+
+    OneShotMetadataDMA dma;
+    dma.allocate(4096);
+    int32_t vals[4] = {7, 8, 9, 10};
+    dma.reset_pack();
+    int32_t* d_vals = dma.pack(vals, 4);
+    dma.flush_async(stream);
+    int32_t host_back[4] = {};
+    ANON_CUDA_CHECK(cudaMemcpyAsync(host_back, d_vals, sizeof(host_back), cudaMemcpyDeviceToHost, stream));
+    ANON_CUDA_CHECK(cudaStreamSynchronize(stream));
+    CHECK(host_back[0] == 7 && host_back[3] == 10);
+
+    BucketedGraphCache gcache;
+    gcache.configure_buckets(128);
+    gcache.capture(8, stream, [&]() {
+        ANON_CUDA_CHECK(cudaMemsetAsync(p1, 0, 1024 * sizeof(float), stream));
+    });
+    gcache.launch(8, stream);
+
+    CudaEventProfiler prof;
+    prof.begin_stage("memset_graph", stream);
+    gcache.launch(8, stream);
+    prof.end_stage(stream);
+    auto spans = prof.collect_and_reset();
+    CHECK(spans.size() == 1 && spans[0].ms >= 0.0f);
+
+    CuBlasLtPlanCache lt;
+    lt.init(4ull * 1024 * 1024);
+    CHECK(lt.handle() != nullptr);
+    lt.destroy();
+
+    gcache.clear();
+    arena.destroy();
+    cudaStreamDestroy(stream);
+
+    std::cout << "[PASS] test_cuda_runtime_module (GPU='" << info.name << "', SM"
+              << info.sm_major << info.sm_minor << ", SMs=" << info.sm_count << ")\n";
+}
+#endif
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::cerr << "Usage: " << argv[0] << " <path/to/libtest_stub_plugin.so>\n";
+        return 1;
+    }
+    fs::path tmp_dir = fs::temp_directory_path() / ("anon_test_" + std::to_string(::getpid()));
+    try {
+        test_json();
+        test_weights_and_config(tmp_dir);
+        test_tokenizer_and_raw_media(tmp_dir);
+        test_kv_cache_and_slots();
+        test_plugin_pool_native_http_and_c_api(argv[1], tmp_dir);
+        test_extensibility_hooks(argv[1], tmp_dir);
+        test_hardware_detector();
+#ifdef ANON_ENABLE_CUDA
+        test_cuda_runtime_module();
+#endif
+        fs::remove_all(tmp_dir);
+        std::cout << "\nALL anon FRAMEWORK TESTS PASSED!\n";
+        return 0;
+    } catch (const std::exception& ex) {
+        fs::remove_all(tmp_dir);
+        std::cerr << "[EXCEPTION] " << ex.what() << "\n";
+        return 1;
+    }
+}
