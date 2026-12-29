@@ -93,7 +93,7 @@ __device__ __forceinline__ void sm120_mma_nvfp4_m16n8k64(
 }
 ```
 
-### 3.2 我们在 RTX 5090 (`SM120`) 上亲手踩过的 6 个底层专属大坑
+### 3.2 我们在 RTX 5090 (`SM120`) 上亲手踩过的 7 个底层专属大坑
 
 1. **【致命 NaN 炸弹】MXFP8 与 NVFP4 共享激活 Scale Buffer 引发 `0x7F` 编码碰撞！**
    - 在 MXFP8 (`UE8M0`) 中，缩放因子 `1.0` 的字节编码是 **`0x7F` (`127`)**；而在 NVFP4 (`UE4M3 / E4M3`) 中，**`0x7F` 恰好代表 `NaN`（指数与尾数全 1）**！
@@ -115,3 +115,50 @@ __device__ __forceinline__ void sm120_mma_nvfp4_m16n8k64(
 6. **【动态下标 `lut[16]` 掉 Stack 与 `288t` 9-Warp Spill】**：
    - 局部 `constexpr uint16_t lut[16]` 动态下标解码 FP4 被 `ptxas` 扔进 32B Local Stack（每元素多一条高延迟 `LDL`），换硬件 `__nv_cvt_fp4x2_to_halfraw2` 清零；
    - `288t`（9-Warp）TMA 核未配 `setmaxnreg` 让渡生产者寄存器，双累加器暴 Spill 掉速 **`-34.7% ~ -39.1%`**（`534 → 336 TF`），改 `256t` 8-Warp 0 Spill 即愈。
+7. **【小 Batch `BS=1` 四大实测陷阱：`128×4` SF 8× 放大、重 SFU 跨块复制、`888 B` 栈溢出与 `510` 块原子栅栏争抢 vs 硬件 `PDL`】**：
+   - 在 `Hy-MT3-1.8B` (`BS=1`) 实测中，单核 `LM Head`（`680` blks × `256t` = `4` blks/SM = `32` warps/SM）已跑出 **`1,716 GB/s`（96% GDDR7 峰值）**，而整网曾被四个具体坑卡死：
+     1. **占用率不足**：仅开 `170` blocks（`1` blk/SM、`9–12` warps/SM）带宽卡死在 `~1,020 GB/s`（`57%`），提到 `3–4` blks/SM（`24–36` warps/SM）立回满带宽；
+     2. **重 SFU 跨块复制**：把 `SiLU(6144)` 融进 `1,024` 个 Down block 导致单层 630 万次 `__expf`，`Down` 暴涨至 **`463 µs`**（降速 `3×`）；拆成单 CTA `<<<1, 384>>>` 写 `12 KB` L1/L2 `half2` 解决；
+     3. **`128×4` Swizzled SF 步进 `8×` 放大**：GEMV 32 个 lane 按 `k_tile` 步进读 swizzled SF 时每 lane 跨 `+512 B` 落入不同 32B DRAM 扇区，触发 `8×` 读放大；加载期反重排成行主序线性副本（1.8B 模型仅 `~70 MB`）后合并为单条 `128B` 读；
+     4. **单地址 `atomicAdd` Megakernel 翻车 vs 硬件 `PDL`**：全网 `510` 块持久化 Megakernel 初版因 `__launch_bounds__(256, 3)` + 大局部数组触发 **`STACK: 888 B`**（带宽跌至 **`674 GB/s`**），清零局部数组后又暴露 **`510` 块争抢单条 L2 缓存行 `atomicAdd` × 258 次（约 `4.0 µs`/栅栏）** 导致整步仅 `520 tok/s`；最终切回零栈溢出（`STACK == 0`）+ SM120 硬件 `PDL`（`griddepcontrol`）+ 线性 SF + 64-block Split-KV + 小 Batch W4A16，实测达到 **`665.7 tok/s` GPU / `633.4 tok/s` HTTP**。
+
+```cpp
+// ❌ SM120 反例：510 块单地址 atomicAdd 全网栅栏（170-SM 争抢单条 L2 行 -> 实测 ~4.0 us/次，整步跌至 520 tok/s）
+__device__ __forceinline__ void bad_grid_barrier_sm120(uint32_t* cnt, uint32_t& sense, uint32_t num_blks) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        uint32_t target = sense + num_blks;
+        atomicAdd(cnt, 1u);
+        while (true) {
+            uint32_t cur;
+            asm volatile("ld.global.acquire.gpu.b32 %0, [%1];" : "=r"(cur) : "l"(cnt) : "memory");
+            if (cur >= target) break;
+        }
+    }
+    sense += num_blks;
+    __syncthreads();
+}
+
+// ✅ SM120 推荐：零 STACK 溢出分核 + 硬件 PDL（先预取只读权重/线性 SF，再 griddepcontrol.wait）
+template <typename Kernel, typename... Args>
+inline void launch_pdl_sm120(dim3 grid, dim3 block, cudaStream_t stream, Kernel k, Args... args) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{grid, block, 0, stream, &attr, 1};
+    cudaLaunchKernelEx(&cfg, k, args...);
+}
+
+__global__ void good_pdl_nvfp4_gemv_small_batch(
+    const uint4* __restrict__ W, const uint32_t* __restrict__ sf_lin,
+    const __half2* x_h2, __nv_bfloat16* Y
+) {
+    // 1. 在 wait 前预取只读权重与行主序线性 SF（100% 合并 128B 读，掩盖前核尾波）
+    uint4 w0 = __ldg(W + threadIdx.x * 2), w1 = __ldg(W + threadIdx.x * 2 + 1);
+    uint32_t sw4 = __ldg(sf_lin + threadIdx.x);
+    asm volatile("griddepcontrol.wait;");              // 2. 硬件等待前核写完 x_h2
+    // ... 用 w0/w1/sw4 与 x_h2 完成 HFMA2 点积并写回 Y ...
+    asm volatile("griddepcontrol.launch_dependents;"); // 3. 提前放行下一依赖核启动
+}
+```
