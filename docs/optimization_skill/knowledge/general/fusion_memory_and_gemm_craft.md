@@ -76,14 +76,14 @@ $$\text{Active CTAs/SM} = \min\left(\text{MaxCTAs}, \left\lfloor \frac{\text{Reg
 
 ## 7. 小 Batch（$M \le M_{\text{cross}}$）极低延迟推理专用工艺与实测踩坑
 
-> **适用场景与判别标准**：单流极低延迟或小并发 Decode。边界 $M_{\text{cross}}$ **不硬编码，以 Phase 0 实际 GPU 探测（`hw_spec.json` 持续带宽、向量 FMA 算力、Tensor Core pad 粒度）与实测微基准交叉点 `t_small_batch_gemv(M) < t_tc_gemm(M)` 为准**（Roofline 预估 $M_{\text{ridge,vec}} = \frac{\text{TFLOPS}_{\text{FP16\_vec}} \cdot \text{BytesPerWeight}}{2 \cdot \text{BW}_{\text{sustained}}}$）。所有小 Batch 核统一命名为 `*_small_batch_*` 并与大 Batch 分轨路由。
+> **适用场景与判别标准**：单流极低延迟或小并发 Decode。边界 $M_{\text{cross}}$ **不硬编码，以 Phase 0 实际 GPU 探测（`hw_spec.json` 持续带宽、向量 FMA 算力、Tensor Core pad 粒度）与实测微基准交叉点 `t_small_batch_gemv(M) < t_tc_gemm(M)` 为准**（Roofline 预估 $M_{\text{ridge,vec}} = \frac{\text{TFLOPS}_{\text{FP16\_vec}} \cdot \text{BytesPerWeight}}{2 \cdot \text{BW}_{\text{sustained}}}$）。所有小 Batch 核统一命名为 `*_small_batch_*` 并与大 Batch 分轨路由（下列实测案例均基于 **RTX 5090 / SM120**，迁移到其他硬件时按 `hw_spec.json` 实测重标定）。
 
 1. **高占用率无波尾映射（按目标卡实测调足 `warps/SM`，杜绝 `1 CTA/SM` 低 MLP）**：
    - 带宽极限吞吐需满足 Little's Law（在途字节 $\ge \text{BW}_{\text{per\_SM}} \times t_{\text{DRAM}}$）。以 RTX 5090（`170` SM / `1,792 GB/s`）为例，仅开 `170` blocks × `9–12` warps/SM 带宽卡死在 `~1,020 GB/s`（`57%`），提到 `3–4` blocks/SM（`24–36` warps/SM，网格为 `sm_count` 整数倍）后单核 `LM Head` 直接跑出 **`1,714 GB/s`（96% 硬件理论峰值）**；其他显卡按 `hw_spec.json` 的 `sm_count` 与延迟探测确定驻留块数。
 2. **动态 `amax` 缩放防 FP16 `HFMA2` 溢出（反例：固定缩放触发 `Inf/NaN` 乱码）**：
    - 跳过激活量化、把 `RMSNorm` / `SiLU(gate)*up` 直接以 `half2` 写入 SMEM 喂给 `__hfma2` 时，SwiGLU 与 Final Norm 的通道 outlier 峰值常超 `1,000+`，用固定除数（`/16` 或 `/64`）会在乘以 FP8(`448`)/NVFP4(`6`) 后直接冲破 FP16 上限（`65504`）导致整行 `Inf`/早吐 EOS。
    - **铁律**：在 SMEM 归约阶段顺带求 `tot_am = max(|x|)`，按 `target_peak / max(tot_am, 1e-6)`（FP8 取 `4.0`，NVFP4 取 `8.0`）把激活归一化进 `[-target_peak, +target_peak]`，写回前再乘回 `tot_am / target_peak`，数学上 100% 免疫 FP16 溢出。
-3. **重 SFU 算子严禁跨数百 CTA 重复融合（反例：`1,024` CTA 融 `SiLU` 暴涨至 `463 µs`）**：
+3. **重 SFU 算子严禁跨数百 CTA 重复融合（RTX 5090 实测反例：`1,024` CTA 融 `SiLU` 暴涨至 `463 µs`）**：
    - `RMSNorm(2048)` 仅需 1 次 `rsqrtf` + `8 KB` L2 读，融进 `510–680` 个 GEMV block 几乎零成本；
    - 但 `SiLU(6144)` 含 `6,144` 次 `__expf` + 除法 + `24 KB` 读，若在 `1,024` 个 Down block 中重复计算，单层高达 **630 万次 SFU 指令（每 token 2 亿次）**，直接把 Down 拖慢 `3×`！正确做法：**单 CTA（`<<<1, 384>>>`）算 1 遍 `SiLU → 12 KB L1/L2 常驻 half2`**，紧接 **零 SMEM、36 warps/SM 的 Split-K Down GEMV**（`__ldg` 直读 L1）。
 4. **低比特块缩放 `128×4` Swizzle 的 `8×` 扇区放大陷阱与线性 SF 缓存**：
@@ -93,11 +93,51 @@ $$\text{Active CTAs/SM} = \min\left(\text{MaxCTAs}, \left\lfloor \frac{\text{Reg
    - `BS=1` 下常规 `dim3(num_kv_heads, 1)` 仅启动 `num_kv_heads` 个 CTA（如 4 个），在高 SM 数卡上会闲置绝大部分 SM（如 170-SM 卡闲置 166 张，实测占整步耗时 `17%–30%`）；更不能用极少 CTA 跑标量逐 token 循环。
    - **解法**：采用 **两段式 Split-KV（`dim3(num_kv_heads, 16)` = `64` blocks × 4 warps 并行扫页 + `<<<num_q_heads, 128>>>` 合并直出非量化 BF16）**，把 KV 并发度放大 `16×` 并顺带消灭 Attention → `O_proj` 的激活量化损失。
 6. **零落盘单网格融合 `Final RMSNorm + LM Head + Argmax`**：
-   - `BS=1` 下大词表（如 `120,818`）切 chunk 写 logits 再做 Argmax 既浪费写带宽又多出十余次启动；改为多块/SM（如 `680` blocks × `256` thr）单网格融合 Norm + GEMV + 块内 Argmax，仅写回每块 1 个 `(val, id)` 经 1 个 CTA 终极归约，零 logits HBM 写，实测稳跑 **`1,716 GB/s`（96% 硬件理论峰值）**。
+   - `BS=1` 下大词表（如 `120,818`）切 chunk 写 logits 再做 Argmax 既浪费写带宽又多出十余次启动；改为多块/SM（如 `680` blocks × `256` thr）单网格融合 Norm + GEMV + 块内 Argmax，仅写回每块 1 个 `(val, id)` 经 1 个 CTA 终极归约，零 logits HBM 写，在 RTX 5090 上实测稳跑 **`1,716 GB/s`（96% 硬件理论峰值）**。
 7. **突破 CUDA Graph 多核栅栏墙：单次启动全网持久化 Megakernel 与 `STACK == 0` 铁律**：
    - **栅栏墙诊断**：当单核 `LM Head` 已打到 `90%+` 显存峰值、但整网有效带宽仍卡在 `~50%` 时，按目标卡实测单核栅栏开销估算 `内核启动数 × t_barrier`（以 RTX 5090 / SM120 为例，即使在 CUDA Graph 内单次硬件栅栏仍约 `2.5–3.0 µs`，`259` 次启动光栅栏就会吃掉 `~725 µs`）。
    - **持久化 Megakernel 四条工程铁律**：
      1. **严防死锁的动态驻留探测**：`init()` 时必调 `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 查本卡最大同驻块数，取 `use_per_sm * sm_count` 启动，确保全部 CTA 100% 同时驻留 SM；内层含 `__syncthreads()` 的行循环必须用统一 `base_row` 外循环保证全 CTA 迭代次数一致；
      2. **核内缓存一致性**：`grid_barrier` 用 `__threadfence()` + `atomicAdd` + `ld.global.acquire.gpu.b32`；**本核内写后重读的激活/中间缓冲严禁使用 `__ldg`**（只读纹理通路不受 `acquire` 失效），仅对静态只读权重用 `__ldg`；
-     3. **`STACK == 0` 强制红线（反例：888 B 局部栈溢出把带宽打崩到 `674 GB/s`）**：全网 Megakernel 为保多块驻留而限制寄存器上限（如 `__launch_bounds__(256, 3)` 限 `<= 80` regs）时，任何大局部数组（如 `vx[16], vw[16], val[24], ms[16], rq[4][4]`）都会立刻触发数百字节 `STACK` Spill 拖垮整网！**必须改用 2-pass L1/L2 直读（0 局部数组）+ `union` 复用 SMEM**，并用 `cuobjdump --dump-resource-usage` 硬检 `STACK == 0`；
-     4. **实测取舍（真实翻车记录）**：在 170-SM RTX 5090 上实测 `510` 块单地址 `atomicAdd` 栅栏 × 258 次存在严重 L2 原子争抢（每次栅栏约 `4.0 µs`，整步跌至 `520 tok/s`），反而不及零栈溢出（`STACK == 0`）+ SM120 硬件 `PDL`（`griddepcontrol.wait / launch_dependents`）+ 线性 SF 缓存 + 小 Batch W4A16 融合核（实测 `665.7 tok/s` GPU / `633.4 tok/s` HTTP）。若持久化 Megakernel 实测不及硬件 PDL 分核方案，**立即保留实测更快者**并记录原因。
+     3. **`STACK == 0` 强制红线（RTX 5090 / SM120 实测反例：`888 B` 局部栈溢出把有效带宽打崩到 `674 GB/s`，仅剩峰值 `38%`）**：全网 Megakernel 为保多块驻留而限制寄存器上限（如 `__launch_bounds__(256, 3)` 限 `<= 80` regs）时，任何大局部数组（如 `vx[16], vw[16], val[24], ms[16], rq[4][4]`）都会立刻触发数百字节 `STACK` Spill 拖垮整网！**必须改用 2-pass L1/L2 直读（0 局部数组）+ `union` 复用 SMEM**，并用 `cuobjdump --dump-resource-usage` 硬检 `STACK == 0`；
+     4. **实测取舍（RTX 5090 / SM120 真实翻车记录）**：在 170-SM RTX 5090 上实测 `510` 块单地址 `atomicAdd` 栅栏 × 258 次存在严重 L2 原子争抢（每次栅栏约 `4.0 µs`，整步跌至 `520 tok/s`），反而不及零栈溢出（`STACK == 0`）+ SM120 硬件 `PDL`（`griddepcontrol.wait / launch_dependents`）+ 线性 SF 缓存 + 小 Batch W4A16 融合核（实测 `665.7 tok/s` GPU / `633.4 tok/s` HTTP）。若持久化 Megakernel 实测不及硬件 PDL 分核方案，**立即保留实测更快者**并记录原因。
+
+```cpp
+// ❌ 反例：单地址 atomicAdd 全网栅栏（高 SM 卡上数百 CTA 争抢同一条 L2 缓存行）
+__device__ __forceinline__ void bad_grid_barrier(uint32_t* cnt, uint32_t& sense, uint32_t num_blks) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        uint32_t target = sense + num_blks;
+        atomicAdd(cnt, 1u); // 510 CTAs 串行轰炸同一地址 -> RTX 5090 实测 ~4.0 us/次！
+        while (true) {
+            uint32_t cur;
+            asm volatile("ld.global.acquire.gpu.b32 %0, [%1];" : "=r"(cur) : "l"(cnt) : "memory");
+            if (cur >= target) break;
+        }
+    }
+    sense += num_blks;
+    __syncthreads();
+}
+
+// ✅ 推荐（SM90+/SM120 硬件 PDL）：零原子争抢、零 STACK 溢出，硬件重叠加权预取与前序尾波
+template <typename Kernel, typename... Args>
+inline void launch_pdl(dim3 grid, dim3 block, cudaStream_t stream, Kernel k, Args... args) {
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{grid, block, 0, stream, &attr, 1};
+    cudaLaunchKernelEx(&cfg, k, args...);
+}
+
+__global__ void good_pdl_gemv_small_batch(const uint4* __restrict__ W, const half2* x, half* Y) {
+    uint4 w_prefetch = __ldg(W + threadIdx.x); // 1. 在 wait 之前先预取只读静态权重，掩盖前核尾波！
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    asm volatile("griddepcontrol.wait;");      // 2. 硬件等待前序核写完激活 x
+#endif
+    // ... 使用 w_prefetch 与 x 完成 GEMV 并写回 Y ...
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+    asm volatile("griddepcontrol.launch_dependents;"); // 3. 提前放行下一个依赖核启动
+#endif
+}
+```
