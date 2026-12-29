@@ -52,6 +52,7 @@ void print_usage(const char* argv0) {
         << "  --backend-opt <json>      Arbitrary JSON object forwarded to backend_options\n"
         << "  --no-cuda-graph           Disable bucketed static CUDA Graph capture\n"
         << "  --no-prefix-cache         Disable shared prefix page caching\n"
+        << "  --no-zero-preemption      Disable upfront worst-case KV page reservation (optimistic dynamic paging)\n"
         << "  --help                    Show this help\n";
 }
 
@@ -89,6 +90,7 @@ int main(int argc, char** argv) {
         else if (a == "--backend-opt")      rt.backend_options = parse_json_str(need_val("--backend-opt"));
         else if (a == "--no-cuda-graph")    rt.enable_cuda_graph = false;
         else if (a == "--no-prefix-cache")  rt.enable_prefix_cache = false;
+        else if (a == "--no-zero-preemption") rt.zero_preemption = false;
         else {
             std::cerr << "Unknown argument: " << a << "\n";
             print_usage(argv[0]);

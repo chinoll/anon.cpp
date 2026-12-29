@@ -33,6 +33,7 @@ RuntimeConfig parse_runtime_config_json(const char* json_str) {
     cfg.default_max_new_tokens = static_cast<int>(j.get_int("default_max_new_tokens", cfg.default_max_new_tokens));
     cfg.page_size = static_cast<int>(j.get_int("page_size", cfg.page_size));
     cfg.refill_watermark = static_cast<int>(j.get_int("refill_watermark", cfg.refill_watermark));
+    cfg.zero_preemption = j.get_bool("zero_preemption", cfg.zero_preemption);
     cfg.enable_prefix_cache = j.get_bool("enable_prefix_cache", cfg.enable_prefix_cache);
     cfg.enable_cuda_graph = j.get_bool("enable_cuda_graph", cfg.enable_cuda_graph);
     if (const auto* gpus = j.get("gpu_ids"); gpus && gpus->is_array() && !gpus->aval.empty()) {
