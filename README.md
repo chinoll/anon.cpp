@@ -307,8 +307,12 @@ curl -X POST http://127.0.0.1:8000/generate_bin \
 ```text
 anon.cpp/
 ├── include/anon/               # 公共头文件 (backend, scheduler, kv_cache, tokenizer, weights, http_server, c_api, cuda_runtime)
-├── src/                        # 核心库实现与 anon_server 入口
+├── src/                        # 核心库实现与 anon_server 入口（保持零模型代码与零后端耦合）
 ├── tests/                      # 单元与端到端回归测试 (stub_plugin 仅用于验证 dlopen ABI 契约)
+├── examples/
+│   └── backends/               # 独立编译的参考 .so 后端插件示例（通过 dlopen 动态挂载）
+│       ├── hymt_1p8b/          # Hy-MT3-1.8B-FP8 参考后端插件（含大小 Batch 路由与 SM120 NVFP4/PDL 核）
+│       └── minicpm_v47_35b/    # MiniCPM-V-4.7-35B-A3B 参考后端插件（含离线权重打包工具 pack_nvfp4）
 ├── docs/
 │   ├── EXTENDING.md            # 5 大扩展点详细接口与 OpenAI SSE 适配器外挂示例
 │   └── optimization_skill/     # Agent 后端构建与调优 Workflow Skill (SKILL.md, workflows/, templates/, knowledge/)

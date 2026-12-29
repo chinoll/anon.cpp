@@ -6,6 +6,7 @@ build/
 *.dylib
 *.dll
 *.exe
+*.bin
 .DS_Store
 Thumbs.db
 .vscode/
