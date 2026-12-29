@@ -42,10 +42,17 @@ public:
     int total_pages() const { return total_pages_; }
     int max_prefix_pages() const { return max_prefix_pages_; }
     int free_pages() const { return static_cast<int>(free_list_.size()); }
+    int reserved_pages() const { return reserved_pages_; }
+    int available_pages() const { return free_pages() - reserved_pages_; }
     int used_pages() const { return total_pages_ - free_pages(); }
 
-    // Check if `n_pages` can be allocated without preemption
-    bool can_allocate(int n_pages) const { return free_pages() >= n_pages; }
+    // Check if `n_pages` uncommitted pages can be allocated/reserved without preemption
+    bool can_allocate(int n_pages) const { return n_pages >= 0 && available_pages() >= n_pages; }
+
+    // Logical reservation for future decode growth under `zero_preemption`
+    void reserve_pages(int count);
+    void unreserve_pages(int count);
+    int32_t alloc_reserved_page();
 
     // Allocate/free individual pages (O(1))
     int32_t alloc_page();
@@ -73,6 +80,7 @@ public:
 private:
     int total_pages_ = 0;
     int page_size_ = 16;
+    int reserved_pages_ = 0;
     std::vector<int32_t> free_list_;
     std::vector<int32_t> ref_counts_;
 

@@ -167,6 +167,7 @@ private:
         GenerationRequest req;
         int32_t slot_id = -1;
         std::vector<int32_t> pages;
+        int reserved_extra_pages = 0; // Future decode pages reserved under `zero_preemption`
         int cached_prefix_len = 0;
         int seq_len = 0;
         int32_t last_token = -1;

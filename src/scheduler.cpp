@@ -273,7 +273,7 @@ bool InferenceRuntime::register_shared_prefix(const std::vector<int32_t>& prefix
     kv_mgr_.register_prefix_pages(aligned, pages);
     {
         std::lock_guard<std::mutex> lk(metrics_mu_);
-        metrics_.free_kv_pages = kv_mgr_.free_pages();
+        metrics_.free_kv_pages = kv_mgr_.available_pages();
     }
     return true;
 }
@@ -493,9 +493,15 @@ void InferenceRuntime::complete_sequence(ActiveSeq& seq, FinishReason reason) {
     }
 
     int32_t slot = seq.slot_id;
-    if (uses_framework_kv() && !seq.pages.empty()) {
-        kv_mgr_.release_sequence_pages(seq.pages);
-        seq.pages.clear();
+    if (uses_framework_kv()) {
+        if (seq.reserved_extra_pages > 0) {
+            kv_mgr_.unreserve_pages(seq.reserved_extra_pages);
+            seq.reserved_extra_pages = 0;
+        }
+        if (!seq.pages.empty()) {
+            kv_mgr_.release_sequence_pages(seq.pages);
+            seq.pages.clear();
+        }
     }
     backend_->on_slot_freed(slot);
     slot_mgr_.release(slot);
@@ -506,7 +512,7 @@ void InferenceRuntime::complete_sequence(ActiveSeq& seq, FinishReason reason) {
         ++metrics_.completed_requests;
         if (reason == FinishReason::Cancelled) ++metrics_.cancelled_requests;
         metrics_.active_slots = slot_mgr_.active_count();
-        metrics_.free_kv_pages = uses_framework_kv() ? kv_mgr_.free_pages() : 0;
+        metrics_.free_kv_pages = uses_framework_kv() ? kv_mgr_.available_pages() : 0;
     }
 }
 
@@ -518,7 +524,7 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
     state.active_slots = slot_mgr_.active_count();
     state.free_slots = free_now;
     state.max_slots = caps_.max_slots;
-    state.free_kv_pages = uses_framework_kv() ? kv_mgr_.free_pages() : 0;
+    state.free_kv_pages = uses_framework_kv() ? kv_mgr_.available_pages() : 0;
     state.total_kv_pages = uses_framework_kv() ? kv_mgr_.total_pages() : 0;
 
     std::vector<GenerationRequest> batch_candidates;
@@ -595,18 +601,42 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
         int prompt_len = static_cast<int>(req.prompt_tokens.size());
         std::vector<int32_t> seq_pages;
         int cached_prefix = 0;
+        int prompt_extra = 0;
+        int future_reserve = 0;
         if (uses_framework_kv()) {
             if (rt_cfg_.enable_prefix_cache && caps_.supports_prefix_cache) {
                 cached_prefix = kv_mgr_.match_prefix(req.prompt_tokens, seq_pages);
             }
-            int reserve_total_len = rt_cfg_.zero_preemption
-                ? std::min(caps_.max_seq_len, prompt_len + req.params.max_new_tokens)
-                : prompt_len;
-            int total_pages_needed = pages_needed_for_tokens(reserve_total_len);
-            int extra_pages_needed = std::max(0, total_pages_needed - static_cast<int>(seq_pages.size()));
+            const int prompt_pages_needed = pages_needed_for_tokens(prompt_len);
+            prompt_extra = std::max(0, prompt_pages_needed - static_cast<int>(seq_pages.size()));
+
+            const int max_kv_len = std::max(
+                prompt_len,
+                std::min(caps_.max_seq_len, prompt_len + req.params.max_new_tokens) - 1);
+            const int total_pages_needed = rt_cfg_.zero_preemption
+                ? pages_needed_for_tokens(max_kv_len)
+                : prompt_pages_needed;
+            const int extra_pages_needed = std::max(0, total_pages_needed - static_cast<int>(seq_pages.size()));
+            future_reserve = std::max(0, extra_pages_needed - prompt_extra);
+
             if (!kv_mgr_.can_allocate(extra_pages_needed)) {
                 kv_mgr_.release_sequence_pages(seq_pages);
-                requeue.push_back(std::move(req));
+                if (slot_mgr_.active_count() == 0 && admitted_slots.empty()) {
+                    // Impossible to satisfy even in an empty pool — fail fast instead of livelocking
+                    if (req.on_token) {
+                        TokenEvent ev;
+                        ev.request_id = req.request_id;
+                        ev.is_finished = true;
+                        ev.finish_reason = FinishReason::Error;
+                        ev.prompt_tokens = prompt_len;
+                        req.on_token(ev);
+                    }
+                    std::lock_guard<std::mutex> lk(metrics_mu_);
+                    ++metrics_.completed_requests;
+                    ++metrics_.kv_preemptions;
+                } else {
+                    requeue.push_back(std::move(req));
+                }
                 continue;
             }
         }
@@ -620,11 +650,12 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
         }
 
         if (uses_framework_kv()) {
-            int prompt_pages_needed = pages_needed_for_tokens(prompt_len);
-            int prompt_extra = std::max(0, prompt_pages_needed - static_cast<int>(seq_pages.size()));
             if (prompt_extra > 0) {
                 auto alloc = kv_mgr_.alloc_pages(prompt_extra);
                 seq_pages.insert(seq_pages.end(), alloc.begin(), alloc.end());
+            }
+            if (future_reserve > 0) {
+                kv_mgr_.reserve_pages(future_reserve);
             }
         }
 
@@ -634,6 +665,7 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
         auto seq = std::make_unique<ActiveSeq>(tokenizer_, req.params.skip_special_tokens);
         seq->slot_id = slot;
         seq->pages = std::move(seq_pages);
+        seq->reserved_extra_pages = future_reserve;
         seq->cached_prefix_len = cached_prefix;
         seq->seq_len = prompt_len;
         seq->req = std::move(req);
@@ -677,7 +709,7 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
         metrics_.total_prefill_tokens += pb.total_tokens;
         metrics_.total_prefill_sec += prefill_sec;
         metrics_.active_slots = slot_mgr_.active_count();
-        metrics_.free_kv_pages = uses_framework_kv() ? kv_mgr_.free_pages() : 0;
+        metrics_.free_kv_pages = uses_framework_kv() ? kv_mgr_.available_pages() : 0;
     }
 
     for (size_t i = 0; i < admitted_slots.size(); ++i) {
@@ -744,16 +776,21 @@ void InferenceRuntime::run_one_decode_step() {
         auto& seq = *active_by_slot_[s];
         if (use_kv) {
             int need_pages = pages_needed_for_tokens(seq.seq_len);
-            if (static_cast<int>(seq.pages.size()) < need_pages) {
-                if (!kv_mgr_.can_allocate(1)) {
-                    {
-                        std::lock_guard<std::mutex> lk(metrics_mu_);
-                        ++metrics_.kv_preemptions;
+            while (static_cast<int>(seq.pages.size()) < need_pages) {
+                if (seq.reserved_extra_pages > 0) {
+                    seq.pages.push_back(kv_mgr_.alloc_reserved_page());
+                    --seq.reserved_extra_pages;
+                } else {
+                    if (!kv_mgr_.can_allocate(1)) {
+                        {
+                            std::lock_guard<std::mutex> lk(metrics_mu_);
+                            ++metrics_.kv_preemptions;
+                        }
+                        complete_sequence(seq, FinishReason::Error);
+                        return;
                     }
-                    complete_sequence(seq, FinishReason::Error);
-                    return;
+                    seq.pages.push_back(kv_mgr_.alloc_page());
                 }
-                seq.pages.push_back(kv_mgr_.alloc_page());
             }
             db.kv_indices.insert(db.kv_indices.end(), seq.pages.begin(), seq.pages.end());
             db.kv_indptr.push_back(static_cast<int32_t>(db.kv_indices.size()));
@@ -780,7 +817,7 @@ void InferenceRuntime::run_one_decode_step() {
         metrics_.total_decode_tokens += active_b;
         metrics_.total_decode_sec += dec_sec;
         metrics_.sum_active_slots_over_steps += static_cast<double>(active_b);
-        metrics_.free_kv_pages = use_kv ? kv_mgr_.free_pages() : 0;
+        metrics_.free_kv_pages = use_kv ? kv_mgr_.available_pages() : 0;
     }
 
     step_slots_buf_.assign(db.slot_ids.begin(), db.slot_ids.end());

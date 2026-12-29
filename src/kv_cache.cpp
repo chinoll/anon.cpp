@@ -17,6 +17,7 @@ void PagedKvManager::init(int num_total_pages, int page_size) {
 void PagedKvManager::reset() {
     prefix_table_.clear();
     max_prefix_pages_ = 0;
+    reserved_pages_ = 0;
     ref_counts_.assign(static_cast<size_t>(total_pages_), 0);
     free_list_.clear();
     free_list_.reserve(static_cast<size_t>(total_pages_));
@@ -26,9 +27,33 @@ void PagedKvManager::reset() {
     }
 }
 
+void PagedKvManager::reserve_pages(int count) {
+    if (count < 0 || available_pages() < count) {
+        throw std::runtime_error("PagedKvManager: insufficient available pages to reserve (requested=" +
+                                 std::to_string(count) + ", available=" + std::to_string(available_pages()) + ")");
+    }
+    reserved_pages_ += count;
+}
+
+void PagedKvManager::unreserve_pages(int count) {
+    if (count <= 0) return;
+    reserved_pages_ = std::max(0, reserved_pages_ - count);
+}
+
+int32_t PagedKvManager::alloc_reserved_page() {
+    if (reserved_pages_ <= 0 || free_list_.empty()) {
+        throw std::runtime_error("PagedKvManager: no reserved KV page available");
+    }
+    --reserved_pages_;
+    int32_t pid = free_list_.back();
+    free_list_.pop_back();
+    ref_counts_[pid] = 1;
+    return pid;
+}
+
 int32_t PagedKvManager::alloc_page() {
-    if (free_list_.empty()) {
-        throw std::runtime_error("PagedKvManager: out of KV pages");
+    if (available_pages() <= 0 || free_list_.empty()) {
+        throw std::runtime_error("PagedKvManager: out of unreserved KV pages");
     }
     int32_t pid = free_list_.back();
     free_list_.pop_back();
@@ -37,9 +62,9 @@ int32_t PagedKvManager::alloc_page() {
 }
 
 std::vector<int32_t> PagedKvManager::alloc_pages(int count) {
-    if (count < 0 || free_pages() < count) {
+    if (count < 0 || available_pages() < count) {
         throw std::runtime_error("PagedKvManager: insufficient free pages (requested=" +
-                                 std::to_string(count) + ", free=" + std::to_string(free_pages()) + ")");
+                                 std::to_string(count) + ", available=" + std::to_string(available_pages()) + ")");
     }
     std::vector<int32_t> pages;
     pages.reserve(static_cast<size_t>(count));

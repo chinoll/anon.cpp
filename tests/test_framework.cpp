@@ -885,6 +885,183 @@ void test_hardware_detector() {
     std::cout << "[PASS] test_hardware_detector (arch/SKU/SM/VRAM/CUDA/driver mismatch warning)\n";
 }
 
+void test_zero_preemption_kv_reservation() {
+    struct CapacityMockBackend final : public IModelBackend {
+        int num_pages = 512;
+        int page_size = 4;
+        int eos_after_steps = -1; // -1 = never emit EOS (always run to max_new_tokens)
+        std::atomic<int> max_concurrent_decode{0};
+        std::vector<int> step_counts;
+
+        ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+            step_counts.assign(static_cast<size_t>(rt.max_batch_size), 0);
+            ModelCapabilities c;
+            c.model_name = "kv-capacity-mock";
+            c.vocab_size = 128;
+            c.max_seq_len = rt.max_seq_len;
+            c.page_size = page_size;
+            c.kv_management = KvManagement::FrameworkPaged;
+            c.num_kv_pages = num_pages;
+            c.max_slots = rt.max_batch_size;
+            c.supports_prefix_cache = true;
+            return c;
+        }
+        void on_slot_allocated(int32_t slot_id) override {
+            if (slot_id >= 0 && slot_id < static_cast<int>(step_counts.size())) step_counts[slot_id] = 0;
+        }
+        void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.resize(b.items.size());
+            for (size_t i = 0; i < b.items.size(); ++i) {
+                int s = b.items[i].slot_id;
+                step_counts[s] = 1;
+                out[i] = (eos_after_steps == 1) ? 2 : 7;
+            }
+        }
+        void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            int cur_max = max_concurrent_decode.load();
+            while (b.active_batch > cur_max && !max_concurrent_decode.compare_exchange_weak(cur_max, b.active_batch)) {}
+            out.resize(static_cast<size_t>(b.active_batch));
+            for (int i = 0; i < b.active_batch; ++i) {
+                // Verify kv_indptr page count matches ceil(seq_len / page_size)
+                int pages_given = b.kv_indptr[i + 1] - b.kv_indptr[i];
+                int pages_exp = (b.seq_lens[i] + page_size - 1) / page_size;
+                CHECK(pages_given == pages_exp);
+                int s = b.slot_ids[i];
+                ++step_counts[s];
+                out[i] = (eos_after_steps > 0 && step_counts[s] >= eos_after_steps) ? 2 : 7;
+            }
+        }
+    };
+
+    // 1. Exact bug reproducer: 512 total pages, 2 concurrent requests each needing 257 pages (20x repetitions)
+    {
+        ModelConfig mcfg;
+        mcfg.eos_token_ids = {2};
+        RuntimeConfig rt;
+        rt.max_batch_size = 4;
+        rt.max_seq_len = 2048;
+        rt.page_size = 4;
+        rt.zero_preemption = true;
+        rt.enable_prefix_cache = false;
+        rt.refill_watermark = 1;
+
+        auto be = std::make_unique<CapacityMockBackend>();
+        auto* be_ptr = be.get();
+        InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+        runtime.start();
+
+        for (int round = 0; round < 20; ++round) {
+            be_ptr->max_concurrent_decode.store(0);
+            std::vector<GenerationRequest> reqs(2);
+            for (auto& r : reqs) {
+                r.prompt_tokens = {10, 11, 12, 13}; // 1 page prompt
+                r.params.max_new_tokens = 1025;     // max_kv_len = 4 + 1025 - 1 = 1028 -> 257 pages!
+            }
+            auto res = runtime.generate_batch(std::move(reqs));
+            CHECK(res.size() == 2);
+            for (const auto& r : res) {
+                CHECK(r.finish_reason == FinishReason::Length);
+                CHECK(r.completion_tokens == 1025);
+            }
+            CHECK(be_ptr->max_concurrent_decode.load() == 1);
+            auto m = runtime.metrics();
+            CHECK(m.kv_preemptions == 0);
+            CHECK(m.free_kv_pages == 512);
+        }
+        runtime.stop();
+    }
+
+    // 2. Exact-fit co-admission: 2 concurrent requests each needing 256 pages (256 + 256 == 512)
+    {
+        ModelConfig mcfg;
+        mcfg.eos_token_ids = {2};
+        RuntimeConfig rt;
+        rt.max_batch_size = 4;
+        rt.max_seq_len = 2048;
+        rt.page_size = 4;
+        rt.zero_preemption = true;
+        rt.enable_prefix_cache = false;
+
+        auto be = std::make_unique<CapacityMockBackend>();
+        auto* be_ptr = be.get();
+        InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+        runtime.start();
+
+        std::vector<GenerationRequest> reqs(2);
+        for (auto& r : reqs) {
+            r.prompt_tokens = {10, 11, 12, 13};
+            r.params.max_new_tokens = 1021; // max_kv_len = 1024 -> 256 pages
+        }
+        auto res = runtime.generate_batch(std::move(reqs));
+        CHECK(res[0].finish_reason == FinishReason::Length && res[0].completion_tokens == 1021);
+        CHECK(res[1].finish_reason == FinishReason::Length && res[1].completion_tokens == 1021);
+        CHECK(be_ptr->max_concurrent_decode.load() == 2);
+        auto m = runtime.metrics();
+        CHECK(m.kv_preemptions == 0 && m.free_kv_pages == 512);
+        runtime.stop();
+    }
+
+    // 3. Early EOS unreserve + Shared-prefix reservation (2 shared + 255 + 255 == 512) + Oversized fail-fast
+    {
+        ModelConfig mcfg;
+        mcfg.eos_token_ids = {2};
+        RuntimeConfig rt;
+        rt.max_batch_size = 4;
+        rt.max_seq_len = 4096;
+        rt.page_size = 4;
+        rt.zero_preemption = true;
+        rt.enable_prefix_cache = true;
+
+        auto be = std::make_unique<CapacityMockBackend>();
+        auto* be_ptr = be.get();
+        InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+        runtime.start();
+
+        // 3a. Shared 2-page prefix allows two 257-page requests to co-admit (2 + 255 + 255 == 512)
+        CHECK(runtime.register_shared_prefix({100, 101, 102, 103, 104, 105, 106, 107}));
+        CHECK(runtime.metrics().free_kv_pages == 510);
+        {
+            std::vector<GenerationRequest> reqs(2);
+            for (auto& r : reqs) {
+                r.prompt_tokens = {100, 101, 102, 103, 104, 105, 106, 107, 99}; // 9 tokens (2 shared + 1 private)
+                r.params.max_new_tokens = 1020; // max_kv_len = 9 + 1020 - 1 = 1028 -> 257 pages (255 extra)
+            }
+            auto res = runtime.generate_batch(std::move(reqs));
+            CHECK(res[0].finish_reason == FinishReason::Length && res[1].finish_reason == FinishReason::Length);
+            CHECK(be_ptr->max_concurrent_decode.load() == 2);
+            CHECK(runtime.metrics().kv_preemptions == 0 && runtime.metrics().free_kv_pages == 510);
+        }
+
+        // 3b. Early EOS releases unused reserved credits cleanly
+        be_ptr->eos_after_steps = 5;
+        {
+            std::vector<GenerationRequest> reqs(2);
+            for (auto& r : reqs) {
+                r.prompt_tokens = {1, 2, 3, 4};
+                r.params.max_new_tokens = 1025; // 257 pages worst-case, stops after 5 tokens
+            }
+            auto res = runtime.generate_batch(std::move(reqs));
+            CHECK(res[0].finish_reason == FinishReason::Stop && res[0].completion_tokens == 5);
+            CHECK(res[1].finish_reason == FinishReason::Stop && res[1].completion_tokens == 5);
+            CHECK(runtime.metrics().kv_preemptions == 0 && runtime.metrics().free_kv_pages == 510);
+        }
+
+        // 3c. Single request exceeding entire pool fails fast instead of deadlocking
+        be_ptr->eos_after_steps = -1;
+        {
+            GenerationRequest big;
+            big.prompt_tokens = {1, 2, 3, 4};
+            big.params.max_new_tokens = 2500; // needs > 600 pages > 510 available
+            auto res = runtime.generate_sync(std::move(big));
+            CHECK(res.finish_reason == FinishReason::Error);
+            CHECK(runtime.metrics().free_kv_pages == 510);
+        }
+        runtime.stop();
+    }
+
+    std::cout << "[PASS] test_zero_preemption_kv_reservation (20x 2x257/512 + 2x256/512 + shared-prefix + early-EOS + fail-fast)\n";
+}
+
 #ifdef ANON_ENABLE_CUDA
 void test_cuda_runtime_module() {
     int count = 0;
@@ -962,6 +1139,7 @@ int main(int argc, char** argv) {
         test_plugin_pool_native_http_and_c_api(argv[1], tmp_dir);
         test_extensibility_hooks(argv[1], tmp_dir);
         test_hardware_detector();
+        test_zero_preemption_kv_reservation();
 #ifdef ANON_ENABLE_CUDA
         test_cuda_runtime_module();
 #endif
