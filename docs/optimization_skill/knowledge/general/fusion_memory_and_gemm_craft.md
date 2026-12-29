@@ -35,7 +35,7 @@
    $$\text{SMEM}_{\text{per\_block}} \le \left\lfloor \frac{\text{SMEM}_{\text{max\_per\_SM}}}{N_{\text{blk}}} \right\rfloor$$
    通过 `union` 复用互斥阶段 SMEM 跨过 `1 → 2 CTA/SM` 阈值，实测常带来 `20%–27%` 直接提速。
 2. **SMEM 准入红线与 Cycle-0 寄存器直取**：SMEM 只放**跨线程协作或复用 $\ge 2$ 次**的数据；对于每线程只消费 1 次的数据（如逐通道卷积核或门控偏置），直接在 Kernel 入口 **Cycle-0 发起向量/流式加载直进寄存器**，用前置计算掩盖访存延迟，直接省掉 SMEM 写 + 读 + 1 次 `__syncthreads()`！多级流水默认 **2-Stage 双缓冲**。
-3. **零 Bank Conflict（32 Banks × 4B = 128B）**：① Padding 法（如 `float sm[8][33]`、`uint8_t sm_vt[72][64 + 16]`）；② XOR Swizzle 法（0 额外 SMEM：`col_phys = col_log ^ (row & 7)`）。
+3. **零 Bank Conflict（按目标硬件片上存储 Bank 数 × 位宽参数化，切忌跨架构硬套）**：先核对 `hw_spec.json` 与目标架构手册（如 NVIDIA `SM70–SM120` 为 `32 Banks × 4B = 128B`，`SM90+` TMA/WGMMA 另需按 16B 原子粒度配硬件 `32B/64B/128B Swizzle`；AMD LDS 视 CDNA/RDNA 架构分为 `32` 或 `64 Banks × 4B`；Intel SLM / 昇腾 UB / Apple Threadgroup 亦各有对齐规则），再选择：① Padding 法（令行跨距与 Bank 数互质，如 NVIDIA 下 `float sm[8][33]`、`uint8_t sm_vt[72][64 + 16]`）；② XOR Swizzle 法（0 额外 SMEM：`col_phys = col_log ^ (row & (banks_per_row - 1))`）。
 4. **L2 分层作战（严格参数化到本卡 `l2_effective_mib`）**：
    - ① 写完立刻重读的临时块（如 `LM Head` 词表切片、去物化索引小表）严控在 `hw_spec.json` 实测 `l2_effective_mib` 以内；
    - ② 大 GEMM 计算单组工作集选定 `GROUP_M` 或 `GROUP_N` 驻留 L2，并开启 **2D 蛇形扫描（`Serpentine`）**；
@@ -90,12 +90,12 @@ $$\text{Active CTAs/SM} = \min\left(\text{MaxCTAs}, \left\lfloor \frac{\text{Reg
    - Tensor Core `128×4` swizzled Scale Factor 布局中，同一行相邻 `k_tile` 地址间隔 **`+512` 字节**；小 Batch GEMV 若让 32 个 lane 沿 K 维步进直读 swizzled SF，每个 lane 落入不同 32B DRAM 扇区，触发 **`8×` 显存读放大**（实测直接把 NVFP4 `Gate+Up` 和 `Down` 有效带宽腰斩！）。
    - **解法**：加载期用 `< 0.5 ms` 核把 NVFP4 Scale Factor 离线反重排为一份极小的行主序线性副本（1.8B 模型仅 `~70 MB`），让 GEMV 32 个 lane 用单条合并 `uint32_t`（1 条 128B 缓存行）读完一整行 SF，彻底消除 8× 读放大；大 Batch 仍走原 swizzled SF 喂 Tensor Core，互不干扰。
 5. **小 Batch Decode Attention 必须 Split-KV（反例：仅开 `num_kv_heads = 4` 个 CTA 闲置 97.6% SM）**：
-   - `BS=1` 下常规 `dim3(num_kv_heads, 1)` 只启动 4 个 CTA，170 张 SM 闲置 166 张，实测占整步耗时 `17%–30%`（`271 µs`）；更不能用 4 个 CTA 跑标量逐 token 循环（会反跌到 `540 µs`）。
+   - `BS=1` 下常规 `dim3(num_kv_heads, 1)` 仅启动 `num_kv_heads` 个 CTA（如 4 个），在高 SM 数卡上会闲置绝大部分 SM（如 170-SM 卡闲置 166 张，实测占整步耗时 `17%–30%`）；更不能用极少 CTA 跑标量逐 token 循环。
    - **解法**：采用 **两段式 Split-KV（`dim3(num_kv_heads, 16)` = `64` blocks × 4 warps 并行扫页 + `<<<num_q_heads, 128>>>` 合并直出非量化 BF16）**，把 KV 并发度放大 `16×` 并顺带消灭 Attention → `O_proj` 的激活量化损失。
 6. **零落盘单网格融合 `Final RMSNorm + LM Head + Argmax`**：
    - `BS=1` 下大词表（如 `120,818`）切 chunk 写 logits 再做 Argmax 既浪费写带宽又多出十余次启动；改为多块/SM（如 `680` blocks × `256` thr）单网格融合 Norm + GEMV + 块内 Argmax，仅写回每块 1 个 `(val, id)` 经 1 个 CTA 终极归约，零 logits HBM 写，实测稳跑 **`1,716 GB/s`（96% 硬件理论峰值）**。
 7. **突破 CUDA Graph 多核栅栏墙：单次启动全网持久化 Megakernel 与 `STACK == 0` 铁律**：
-   - **栅栏墙诊断**：当单核 `LM Head` 已打到 `96%` 显存峰值、但整网有效带宽仍卡在 `~50%` 时，计算 `内核启动数 × 单核硬件栅栏耗时（SM120 实测即使在 CUDA Graph 内也约 2.5–3.0 µs/核）`——`259` 次启动光栅栏就会吃掉 `~725 µs`（占整步一半时间！）。
+   - **栅栏墙诊断**：当单核 `LM Head` 已打到 `90%+` 显存峰值、但整网有效带宽仍卡在 `~50%` 时，按目标卡实测单核栅栏开销估算 `内核启动数 × t_barrier`（以 RTX 5090 / SM120 为例，即使在 CUDA Graph 内单次硬件栅栏仍约 `2.5–3.0 µs`，`259` 次启动光栅栏就会吃掉 `~725 µs`）。
    - **持久化 Megakernel 四条工程铁律**：
      1. **严防死锁的动态驻留探测**：`init()` 时必调 `cudaOccupancyMaxActiveBlocksPerMultiprocessor` 查本卡最大同驻块数，取 `use_per_sm * sm_count` 启动，确保全部 CTA 100% 同时驻留 SM；内层含 `__syncthreads()` 的行循环必须用统一 `base_row` 外循环保证全 CTA 迭代次数一致；
      2. **核内缓存一致性**：`grid_barrier` 用 `__threadfence()` + `atomicAdd` + `ld.global.acquire.gpu.b32`；**本核内写后重读的激活/中间缓冲严禁使用 `__ldg`**（只读纹理通路不受 `acquire` 失效），仅对静态只读权重用 `__ldg`；
