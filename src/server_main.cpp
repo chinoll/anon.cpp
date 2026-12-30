@@ -2,21 +2,95 @@
 #include "anon/plugin_loader.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
+#include <fcntl.h>
 #include <iostream>
+#include <poll.h>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 
 using namespace anon;
 
 namespace {
 
-HttpServer* g_server = nullptr;
+int g_signal_pipe_wr = -1;
 
 void signal_handler(int) {
-    if (g_server) g_server->stop();
+    int saved_errno = errno;
+    int fd = g_signal_pipe_wr;
+    if (fd >= 0) {
+        const char b = 1;
+        ssize_t r;
+        do {
+            r = ::write(fd, &b, 1);
+        } while (r < 0 && errno == EINTR);
+        (void)r;
+    }
+    errno = saved_errno;
 }
+
+struct SignalWakePipe {
+    int fds[2] = {-1, -1};
+    bool installed = false;
+
+    void install() {
+        if (::pipe2(fds, O_NONBLOCK | O_CLOEXEC) != 0) {
+            throw std::runtime_error("pipe2() failed errno=" + std::to_string(errno));
+        }
+        g_signal_pipe_wr = fds[1];
+        std::signal(SIGPIPE, SIG_IGN);
+        struct sigaction sa{};
+        sa.sa_handler = signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        if (::sigaction(SIGINT, &sa, nullptr) != 0 || ::sigaction(SIGTERM, &sa, nullptr) != 0) {
+            int err = errno;
+            g_signal_pipe_wr = -1;
+            ::close(fds[0]);
+            ::close(fds[1]);
+            fds[0] = fds[1] = -1;
+            throw std::runtime_error("sigaction() failed errno=" + std::to_string(err));
+        }
+        installed = true;
+    }
+
+    void wait_for_signal(const HttpServer& server) const {
+        while (server.is_running()) {
+            pollfd pfd{};
+            pfd.fd = fds[0];
+            pfd.events = POLLIN;
+            int pr = ::poll(&pfd, 1, 200);
+            if (pr > 0 && (pfd.revents & POLLIN)) {
+                char buf[16];
+                while (::read(fds[0], buf, sizeof(buf)) > 0) {}
+                break;
+            }
+        }
+    }
+
+    void uninstall() {
+        if (installed) {
+            struct sigaction dfl{};
+            dfl.sa_handler = SIG_DFL;
+            sigemptyset(&dfl.sa_mask);
+            ::sigaction(SIGINT, &dfl, nullptr);
+            ::sigaction(SIGTERM, &dfl, nullptr);
+            installed = false;
+        }
+        g_signal_pipe_wr = -1;
+        for (int& fd : fds) {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    }
+
+    ~SignalWakePipe() { uninstall(); }
+};
 
 std::vector<int> parse_gpu_list(const std::string& s) {
     std::vector<int> ids;
@@ -107,6 +181,10 @@ int main(int argc, char** argv) {
     }
 
     try {
+        // Install signal wake pipe while single-threaded, before dlopen or worker thread creation.
+        SignalWakePipe sig_wake;
+        sig_wake.install();
+
         BackendPluginLoader plugin;
         plugin.load(backend_so);
 
@@ -132,10 +210,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        g_server = &server;
-        std::signal(SIGINT, signal_handler);
-        std::signal(SIGTERM, signal_handler);
-
         int port = server.start();
         int eff_io_threads = std::max(1, http.io_threads);
         std::cout << "[anon_server] Serving model='" << rt.model_name
@@ -156,9 +230,10 @@ int main(int argc, char** argv) {
         }
         std::cout << std::flush;
 
-        server.wait();
-        g_server = nullptr;
+        sig_wake.wait_for_signal(server);
+        server.stop();
         pool.stop();
+        sig_wake.uninstall();
         return 0;
     } catch (const std::exception& ex) {
         std::cerr << "[anon_server] Fatal: " << ex.what() << "\n";

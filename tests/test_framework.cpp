@@ -1186,6 +1186,80 @@ void test_http_fifo_connection_queue() {
     std::cout << "[PASS] test_http_fifo_connection_queue (FIFO accept queue ordering under single worker)\n";
 }
 
+
+void test_http_shutdown_concurrency() {
+    struct NoopBackend final : public IModelBackend {
+        ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+            ModelCapabilities c;
+            c.model_name = "shutdown-mock";
+            c.vocab_size = 64;
+            c.max_seq_len = rt.max_seq_len;
+            c.max_slots = rt.max_batch_size;
+            c.kv_management = KvManagement::BackendManaged;
+            return c;
+        }
+        void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.assign(b.items.size(), 2);
+        }
+        void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.assign(static_cast<size_t>(b.active_batch), 2);
+        }
+    };
+
+    RuntimeConfig rt;
+    rt.max_batch_size = 4;
+    rt.max_seq_len = 64;
+    EnginePool pool(rt, []() { return std::make_unique<NoopBackend>(); });
+    pool.start();
+
+    // Never-started wait()/stop() must return immediately.
+    {
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        HttpServer idle(pool, hcfg);
+        idle.wait();
+        idle.stop();
+    }
+
+    // Repeated rapid start + concurrent wait()/stop()/stop() stress (exercises conn_cv_ & accept join races).
+    for (int iter = 0; iter < 25; ++iter) {
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        hcfg.io_threads = 4;
+        HttpServer server(pool, hcfg);
+        int port = server.start();
+        CHECK(port > 0);
+        CHECK(server.is_running());
+
+        std::atomic<bool> go{false};
+        std::thread waiter([&]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            server.wait();
+        });
+        std::thread stopper1([&]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            server.stop();
+        });
+        std::thread stopper2([&]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            server.stop();
+        });
+        go.store(true, std::memory_order_release);
+
+        waiter.join();
+        stopper1.join();
+        stopper2.join();
+
+        CHECK(!server.is_running());
+        server.stop(); // idempotent sequential stop
+    }
+
+    pool.stop();
+    std::cout << "[PASS] test_http_shutdown_concurrency (25x rapid start + concurrent wait/stop/stop)\n";
+}
+
 #ifdef ANON_ENABLE_CUDA
 void test_cuda_runtime_module() {
     int count = 0;
@@ -1265,6 +1339,7 @@ int main(int argc, char** argv) {
         test_hardware_detector();
         test_zero_preemption_kv_reservation();
         test_http_fifo_connection_queue();
+        test_http_shutdown_concurrency();
 #ifdef ANON_ENABLE_CUDA
         test_cuda_runtime_module();
 #endif
