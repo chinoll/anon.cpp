@@ -19,6 +19,18 @@ const char* finish_reason_str(FinishReason r) {
 
 namespace {
 
+void emit_terminal_event(const GenerationRequest& req, FinishReason reason, int prompt_len) {
+    if (!req.on_token) return;
+    TokenEvent ev;
+    ev.request_id = req.request_id;
+    ev.token_id = -1;
+    ev.is_finished = true;
+    ev.finish_reason = reason;
+    ev.prompt_tokens = prompt_len;
+    ev.completion_tokens = 0;
+    req.on_token(ev);
+}
+
 std::vector<int> build_default_buckets(int max_b, const std::vector<int>& custom) {
     std::vector<int> out;
     if (!custom.empty()) {
@@ -169,6 +181,10 @@ void InferenceRuntime::stop() {
     queue_cv_.notify_all();
     if (media_prep_thread_.joinable()) media_prep_thread_.join();
     if (worker_.joinable()) worker_.join();
+    {
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        metrics_.queued_requests = 0;
+    }
     running_.store(false);
 }
 
@@ -190,6 +206,7 @@ void InferenceRuntime::media_prep_loop() {
             raw_media_pending_.pop_front();
         }
 
+        bool prep_failed = false;
         if (!req.cancelled || !req.cancelled->load(std::memory_order_relaxed)) {
             if (static_cast<int>(req.prompt_tokens.size()) >= caps_.max_seq_len) {
                 req.prompt_tokens.resize(static_cast<size_t>(caps_.max_seq_len - 1));
@@ -198,24 +215,54 @@ void InferenceRuntime::media_prep_loop() {
                 req.prompt_tokens.push_back(model_cfg_.bos_token_id >= 0 ? model_cfg_.bos_token_id : 0);
             }
             if (!req.prepared_media && (!req.images.empty() || !req.raw_media.empty())) {
-                req.prepared_media = backend_->prepare_media(req.images, req.raw_media, req.prompt_tokens);
-                req.images.clear();
-                req.images.shrink_to_fit();
-                req.raw_media.clear();
-                req.raw_media.shrink_to_fit();
+                try {
+                    req.prepared_media = backend_->prepare_media(req.images, req.raw_media, req.prompt_tokens);
+                } catch (const std::bad_alloc&) {
+                    throw;
+                } catch (const std::exception& ex) {
+                    std::cerr << "[scheduler] prepare_media error (req=" << req.request_id
+                              << "): " << ex.what() << "\n";
+                    prep_failed = true;
+                }
+                if (!prep_failed) {
+                    req.images.clear();
+                    req.images.shrink_to_fit();
+                    req.raw_media.clear();
+                    req.raw_media.shrink_to_fit();
+                }
             }
         }
 
-        size_t qsz = 0;
+        if (prep_failed) {
+            {
+                std::lock_guard<std::mutex> lk(queue_mu_);
+                media_inflight_.fetch_sub(1, std::memory_order_release);
+                std::lock_guard<std::mutex> mlk(metrics_mu_);
+                metrics_.queued_requests = static_cast<int64_t>(pending_.size()) +
+                                           media_inflight_.load(std::memory_order_relaxed);
+                ++metrics_.completed_requests;
+            }
+            queue_cv_.notify_one();
+            emit_terminal_event(req, FinishReason::Error, static_cast<int>(req.prompt_tokens.size()));
+            continue;
+        }
+
+        bool stopping = false;
         {
             std::lock_guard<std::mutex> lk(queue_mu_);
-            pending_.push_back(std::move(req));
-            qsz = pending_.size();
+            if (stop_requested_.load(std::memory_order_acquire)) {
+                stopping = true;
+            } else {
+                pending_.push_back(std::move(req));
+            }
+            media_inflight_.fetch_sub(1, std::memory_order_release);
+            std::lock_guard<std::mutex> mlk(metrics_mu_);
+            metrics_.queued_requests = static_cast<int64_t>(pending_.size()) +
+                                       media_inflight_.load(std::memory_order_relaxed);
         }
-        media_inflight_.fetch_sub(1, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lk(metrics_mu_);
-            metrics_.queued_requests = static_cast<int64_t>(qsz) + media_inflight_.load(std::memory_order_relaxed);
+        if (stopping) {
+            emit_terminal_event(req, FinishReason::Cancelled, static_cast<int>(req.prompt_tokens.size()));
+            continue;
         }
         queue_cv_.notify_one();
     }
@@ -225,7 +272,12 @@ void InferenceRuntime::media_prep_loop() {
         std::lock_guard<std::mutex> lk(media_mu_);
         leftover.swap(raw_media_pending_);
     }
-    media_inflight_.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        media_inflight_.store(0, std::memory_order_release);
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        metrics_.queued_requests = static_cast<int64_t>(pending_.size());
+    }
     for (auto& req : leftover) {
         if (req.on_token) {
             TokenEvent ev;
@@ -594,8 +646,24 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
 
         std::shared_ptr<void> media_handle = req.prepared_media;
         if (!media_handle && caps_.supports_vision && (!req.images.empty() || !req.raw_media.empty())) {
-            media_handle = backend_->prepare_media(req.images, req.raw_media, req.prompt_tokens);
-            req.prepared_media = media_handle;
+            try {
+                media_handle = backend_->prepare_media(req.images, req.raw_media, req.prompt_tokens);
+                req.prepared_media = media_handle;
+            } catch (const std::bad_alloc&) {
+                throw;
+            } catch (const std::exception& ex) {
+                std::cerr << "[scheduler] admit prepare_media error (req=" << req.request_id
+                          << "): " << ex.what() << "\n";
+                {
+                    std::lock_guard<std::mutex> qlk(queue_mu_);
+                    std::lock_guard<std::mutex> mlk(metrics_mu_);
+                    metrics_.queued_requests = static_cast<int64_t>(pending_.size()) +
+                                               media_inflight_.load(std::memory_order_relaxed);
+                    ++metrics_.completed_requests;
+                }
+                emit_terminal_event(req, FinishReason::Error, static_cast<int>(req.prompt_tokens.size()));
+                continue;
+            }
         }
 
         int prompt_len = static_cast<int>(req.prompt_tokens.size());
@@ -642,7 +710,26 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
         }
 
         int uncached_len = prompt_len - cached_prefix;
-        int eff_len = backend_->estimate_effective_prefill_tokens(uncached_len, media_handle);
+        int eff_len = 0;
+        try {
+            eff_len = backend_->estimate_effective_prefill_tokens(uncached_len, media_handle);
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const std::exception& ex) {
+            std::cerr << "[scheduler] estimate_effective_prefill_tokens error (req=" << req.request_id
+                      << "): " << ex.what() << "\n";
+            if (uses_framework_kv()) kv_mgr_.release_sequence_pages(seq_pages);
+            {
+                std::lock_guard<std::mutex> qlk(queue_mu_);
+                std::lock_guard<std::mutex> mlk(metrics_mu_);
+                metrics_.queued_requests = static_cast<int64_t>(pending_.size()) +
+                                           media_inflight_.load(std::memory_order_relaxed);
+                metrics_.free_kv_pages = uses_framework_kv() ? kv_mgr_.available_pages() : 0;
+                ++metrics_.completed_requests;
+            }
+            emit_terminal_event(req, FinishReason::Error, prompt_len);
+            continue;
+        }
         if (!admitted_slots.empty() && eff_token_budget + eff_len > rt_cfg_.prefill_chunk_tokens) {
             if (uses_framework_kv()) kv_mgr_.release_sequence_pages(seq_pages);
             requeue.push_back(std::move(req));
@@ -874,8 +961,15 @@ void InferenceRuntime::worker_loop() {
                             if (static_cast<int>(pending_.size()) >= free_now) return true;
                             int tok_sum = 0;
                             for (const auto& r : pending_) {
-                                tok_sum += backend_->estimate_effective_prefill_tokens(
-                                    static_cast<int>(r.prompt_tokens.size()), r.prepared_media);
+                                try {
+                                    tok_sum += backend_->estimate_effective_prefill_tokens(
+                                        static_cast<int>(r.prompt_tokens.size()), r.prepared_media);
+                                } catch (const std::bad_alloc&) {
+                                    throw;
+                                } catch (const std::exception&) {
+                                    // Defer error isolation to try_admit_and_prefill() outside queue_mu_.
+                                    return true;
+                                }
                                 if (tok_sum >= chunk_budget) return true;
                             }
                             return false;
@@ -910,17 +1004,16 @@ void InferenceRuntime::worker_loop() {
         int32_t s = slot_mgr_.active_slots().back();
         complete_sequence(*active_by_slot_[s], FinishReason::Cancelled);
     }
-    std::lock_guard<std::mutex> lk(queue_mu_);
-    for (auto& req : pending_) {
-        if (req.on_token) {
-            TokenEvent ev;
-            ev.request_id = req.request_id;
-            ev.is_finished = true;
-            ev.finish_reason = FinishReason::Cancelled;
-            req.on_token(ev);
-        }
+    std::vector<GenerationRequest> leftover_pending;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        leftover_pending.swap(pending_);
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        metrics_.queued_requests = media_inflight_.load(std::memory_order_relaxed);
     }
-    pending_.clear();
+    for (auto& req : leftover_pending) {
+        emit_terminal_event(req, FinishReason::Cancelled, static_cast<int>(req.prompt_tokens.size()));
+    }
 }
 
 } // namespace anon
