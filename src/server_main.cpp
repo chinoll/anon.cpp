@@ -1,6 +1,7 @@
 #include "anon/http_server.hpp"
 #include "anon/plugin_loader.hpp"
 
+#include <algorithm>
 #include <csignal>
 #include <cstdlib>
 #include <iostream>
@@ -136,17 +137,24 @@ int main(int argc, char** argv) {
         std::signal(SIGTERM, signal_handler);
 
         int port = server.start();
+        int eff_io_threads = std::max(1, http.io_threads);
         std::cout << "[anon_server] Serving model='" << rt.model_name
                   << "' via plugin='" << backend_so
                   << "' on http://" << http.host << ":" << port
-                  << " (workers=" << rt.gpu_ids.size() << ")\n"
+                  << " (workers=" << rt.gpu_ids.size()
+                  << ", io_threads=" << eff_io_threads << ")\n"
                   << "  Plugin hooks: backend=custom"
                   << " | tokenizer=" << (plugin.has_custom_tokenizer() ? "plugin" : "default-bpe")
                   << " | scheduler=" << (plugin.has_custom_scheduler_policy() ? "plugin" : "default")
                   << " | protocol=" << (custom_adapter ? custom_adapter->name() : "native") << "\n"
                   << "  Native routes: GET /health | GET /metrics | POST /generate | "
-                  << "POST /generate_bin (raw PNG/WebP/JPEG) | POST /batch\n"
-                  << std::flush;
+                  << "POST /generate_bin (raw PNG/WebP/JPEG) | POST /batch\n";
+        if (eff_io_threads < rt.max_batch_size) {
+            std::cout << "  Note: concurrent streaming/sync HTTP requests are bounded by --io-threads ("
+                      << eff_io_threads << " < --max-batch " << rt.max_batch_size
+                      << "); raise --io-threads for high-concurrency streaming (NDJSON/SSE).\n";
+        }
+        std::cout << std::flush;
 
         server.wait();
         g_server = nullptr;

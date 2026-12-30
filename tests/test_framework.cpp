@@ -1062,6 +1062,130 @@ void test_zero_preemption_kv_reservation() {
     std::cout << "[PASS] test_zero_preemption_kv_reservation (20x 2x257/512 + 2x256/512 + shared-prefix + early-EOS + fail-fast)\n";
 }
 
+
+void test_http_fifo_connection_queue() {
+    struct NoopBackend final : public IModelBackend {
+        ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+            ModelCapabilities c;
+            c.model_name = "fifo-mock";
+            c.vocab_size = 64;
+            c.max_seq_len = rt.max_seq_len;
+            c.max_slots = rt.max_batch_size;
+            c.kv_management = KvManagement::BackendManaged;
+            return c;
+        }
+        void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.assign(b.items.size(), 2);
+        }
+        void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.assign(static_cast<size_t>(b.active_batch), 2);
+        }
+    };
+
+    RuntimeConfig rt;
+    rt.max_batch_size = 4;
+    rt.max_seq_len = 64;
+    EnginePool pool(rt, []() { return std::make_unique<NoopBackend>(); });
+    pool.start();
+
+    HttpServerConfig hcfg;
+    hcfg.host = "127.0.0.1";
+    hcfg.port = 0;
+    hcfg.io_threads = 1;
+    HttpServer server(pool, hcfg);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool hold_entered = false;
+    bool release_hold = false;
+    std::vector<int> served_order;
+
+    server.add_route("GET", "/hold", [&](const HttpRequest&) {
+        std::unique_lock<std::mutex> lk(mu);
+        hold_entered = true;
+        cv.notify_all();
+        cv.wait(lk, [&]() { return release_hold; });
+        HttpResponse r;
+        r.body = "ok";
+        return r;
+    });
+    for (int id = 1; id <= 3; ++id) {
+        server.add_route("GET", "/seq" + std::to_string(id), [&, id](const HttpRequest&) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                served_order.push_back(id);
+            }
+            HttpResponse r;
+            r.body = std::to_string(id);
+            return r;
+        });
+    }
+
+    int port = server.start();
+
+    std::thread holder([&]() {
+        std::string resp = http_request_raw(port, build_http("GET", "/hold"));
+        CHECK(resp.find("200 OK") != std::string::npos);
+    });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&]() { return hold_entered; }));
+    }
+
+    auto open_and_send = [&](int id) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(fd >= 0);
+        timeval tv{};
+        tv.tv_sec = 5;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        std::string req = build_http("GET", "/seq" + std::to_string(id));
+        size_t sent = 0;
+        while (sent < req.size()) {
+            ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
+            CHECK(n > 0);
+            sent += static_cast<size_t>(n);
+        }
+        return fd;
+    };
+
+    std::vector<int> fds;
+    for (int id = 1; id <= 3; ++id) {
+        fds.push_back(open_and_send(id));
+        // Allow accept_loop() to accept and push each socket into conn_queue_ while the sole worker is blocked.
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        release_hold = true;
+    }
+    cv.notify_all();
+    holder.join();
+
+    for (int fd : fds) {
+        std::string resp;
+        char buf[256];
+        while (true) {
+            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            resp.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+        CHECK(resp.find("200 OK") != std::string::npos);
+    }
+
+    server.stop();
+    pool.stop();
+
+    CHECK((served_order == std::vector<int>{1, 2, 3}));
+    std::cout << "[PASS] test_http_fifo_connection_queue (FIFO accept queue ordering under single worker)\n";
+}
+
 #ifdef ANON_ENABLE_CUDA
 void test_cuda_runtime_module() {
     int count = 0;
@@ -1140,6 +1264,7 @@ int main(int argc, char** argv) {
         test_extensibility_hooks(argv[1], tmp_dir);
         test_hardware_detector();
         test_zero_preemption_kv_reservation();
+        test_http_fifo_connection_queue();
 #ifdef ANON_ENABLE_CUDA
         test_cuda_runtime_module();
 #endif
