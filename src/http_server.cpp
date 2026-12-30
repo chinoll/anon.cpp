@@ -162,8 +162,8 @@ int HttpServer::start() {
                     std::unique_lock<std::mutex> lk(conn_mu_);
                     conn_cv_.wait(lk, [this]() { return !running_.load() || !conn_queue_.empty(); });
                     if (!running_.load() && conn_queue_.empty()) return;
-                    cfd = conn_queue_.back();
-                    conn_queue_.pop_back();
+                    cfd = conn_queue_.front();
+                    conn_queue_.pop_front();
                 }
                 handle_client(cfd);
             }
