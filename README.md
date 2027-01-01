@@ -36,7 +36,7 @@ The host exposes 5 optional extension points. Every virtual dispatch happens str
 ```text
 +------------------------------------------------------------------------------+
 |  HTTP / Binary Serving (`HttpServer` + `HttpStreamWriter`)                   |
-|    Built-in: GET /health, /metrics | POST /generate, /generate_bin, /batch   |
+|    Built-in: GET /health, /metrics | POST /generate, /generate_bin, /batch, /batch_tokens |
 |    Extension #4: IProtocolAdapter (pluggable OpenAI SSE / custom RPC)        |
 +--------------------------------------+---------------------------------------+
                                        |
@@ -204,8 +204,8 @@ Beyond `anon_server`, you can link directly against `libanon.so` via [`include/a
 
 [`docs/optimization_skill/SKILL.md`](docs/optimization_skill/SKILL.md) provides a framework-agnostic bring-up and multi-round inference optimization workflow (cleanly separating execution workflows from on-demand empirical knowledge). It works both for rapidly building/tuning custom `.so` plugins on `anon.cpp` and for optimizing kernels, GEMMs, or schedulers in any other inference framework:
 
-- **`workflows/` + `templates/`**: from verifying a modular V1 bring-up against `transformers` (`Phase 0`), to `< 40`-line hard-metric profile routing (`Phase 1`), 4-axis orthogonal exploration & 5-tier architectural leaps after single-kernel saturation (`Phase 2`), fusion/GEMM/scheduling execution playbooks (`Playbook A/B/C`), and G1–G4 verification + binary-search debugging (`Phase 4`).
-- **`knowledge/{hardware,layers,general}/`**: empirical tuning notes and pitfall logs organized by **hardware architecture** (cross-generation instruction redlines, `SM120` measurements), **model layer** (`GDN`, `GQA / Gated Attn`, `FFN / MoE / Norm / Head`), and **general craft & troubleshooting**.
+- **`workflows/` + `scripts/probe_env.py`**: environment/GPU probing, V1 bring-up aligned with `transformers` (`Phase 0`), `< 40`-line hard-metric profile routing (`Phase 1`), 4-axis orthogonal exploration & 5-tier architectural leaps (`Phase 2`), fusion/GEMM/`J/TF`/scheduling execution playbooks (`Playbook A/B/C`), and `G1–G4` gates + binary-search debugging (`Phase 4`).
+- **`knowledge/`**: high-density empirical notes on **cross-arch ISA & `SM120` Blackwell** (PTX-first SASS, control-word redlines, Viola SM120 craft), **model layers & fusion/GEMM craft** (`GQA`/`NVFP4 KV`/`Gated Attn`/`GDN`/`MoE`/`CUTLASS 4.x`), and **`nsys`/`ncu`/SASS debugging**.
 
 ---
 
@@ -218,11 +218,14 @@ anon.cpp/
 ├── tests/                      # Unit & E2E regression tests (stub_plugin only verifies the dlopen ABI contract)
 ├── examples/
 │   └── backends/               # Standalone reference .so backend plugins (loaded dynamically via dlopen)
+│       ├── gemma4_e4b/         # Gemma4-E4B-it reference plugin (SM120 NVFP4 KV, CUTLASS 4.x fused GEGLU/Down/OProj, FP8 Embed/PLE)
 │       ├── hymt_1p8b/          # Hy-MT3-1.8B-FP8 reference plugin (small/large-batch routing & SM120 NVFP4/PDL kernels)
 │       └── minicpm_v47_35b/    # MiniCPM-V-4.7-35B-A3B reference plugin (includes offline pack_nvfp4 tool)
+├── tools/
+│   └── anon_sass_opt.py        # Strictly opt-in (ANON_SASS_OPT=0) SM120 cubin SASS audit & control-word post-processor
 ├── docs/
 │   ├── EXTENDING.md            # Detailed documentation for all 5 extension points + OpenAI SSE adapter example
-│   └── optimization_skill/     # Agent backend bring-up & optimization workflow skill (SKILL.md, workflows/, templates/, knowledge/)
+│   └── optimization_skill/     # High-density backend bring-up & optimization skill (SKILL.md, workflows/, knowledge/, scripts/)
 ├── Makefile
 └── CMakeLists.txt
 ```
@@ -322,9 +325,20 @@ Evaluation set: 2,200 **100% SHA1-deduplicated real images**, grouped by input r
 > - **[6] `SGLang 0.5.23`**: `python3 -m sglang.launch_server --model-path /path/to/MiniCPM-V-4.7-35B-A3B --trust-remote-code --quantization modelopt_fp4 --moe-runner-backend flashinfer_cutlass --fp4-gemm-backend flashinfer_cutlass --kv-cache-dtype fp8_e4m3 --mamba-ssm-dtype bfloat16 --disable-radix-cache --attention-backend flashinfer --tokenizer-worker-num 4 --mm-processor-worker-num 4 --chunked-prefill-size 4096` (`4x` adds `--json-model-override-args '{"downsample_mode":"4x"}'`; `--mem-fraction-static 0.90 / C=128` is the maximum non-OOM concurrency for `448/1MP/2MP 16x` & `448 4x`, `ctx=2560, C=128, mem=0.93` for `1MP 4x`, and `ctx=3072, C=96, mem=0.93` for `2MP 4x`; large-batch Prefill/Decode TPS taken from median full-batch scheduler logs).
 > - **[7] `llama.cpp` (`sm_120a` CUDA 13.2 build)**: `llama-server -m minicpmv47-35b-a3b-q4.gguf --mmproj mmproj-minicpmv47[-4x]-f16.gguf -ngl 999 -b 4096 -ub 1024 -fa on -cb -ctk q8_0 -ctv q8_0 --metrics` (per-group optimal slot configs: `1MP 16x` `-np 8 -c 16384`, `2MP 16x` `-np 8 -c 20480`, `448 4x` `-np 8 -c 16384`, `1MP 4x` `-np 4 -c 20480`, `2MP 4x` `-np 4 -c 28672`; `448×448 · 16x` hits an upstream `mtmd/clip.cpp:5230` assertion failure `expected output 306 tokens, got 289`; large-batch Prefill/Decode TPS derived from `--metrics` stage timings and total wall time).
 
-### 3. Host Adapter Overhead (vs. Standalone Native Binaries)
+### 3. `Gemma4-E4B-it` (Real DataComp ~64-tok Caption Summarization, Shared Prefix = 592 tok)
 
-Wrapping the exact same CUDA inference kernels into external `.so` plugins mounted on `anon.cpp`, compared end-to-end against framework-free native binaries on the same RTX 5090:
+Evaluation set: 4,096 / 8,192 unique real DataComp captions (shared system + 2-shot prefix `592` cached KV tokens + mean `227.0` unique input tokens + mean `52–54` output tokens, `max_seq_len=1536`, `max_batch=2560`, zero warmup contamination).
+
+| Stage / Scale (`RTX 5090`, `SM120`) | Config Highlights | Throughput (`cap/s`) | Prefill TPS (`tok/s`) | Decode TPS (`tok/s`) | Output / Total TPS (`tok/s`) | Speedup vs Stage 1 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Stage 1 Baseline (`1× GPU`, `N=1024`) | BF16 `cuBLASLt` + FlashInfer 0.7.0 (`D=256/512`) | `75.79` | `24,700` | `11,000` | — | `1.00×` |
+| **`anon.cpp` Stage 6G-R2 (`1× GPU`, `N=4096/8192`)** | `SelAll-NVFP4(MinQKV-4L)` + Packed `NVFP4 KV` (`3 CTA/SM`) + `FP8 Embed/PLE` (`5.70 GiB`) + CUTLASS 4.x Fused `GEGLU/Down/OProj` + `cascade_decode` | **`364.65`** *(~`369` @ 52 out)* | **`119,927`** | **`65,843`** | **`19,708` / `320K+`** | **`4.88×`** *(`~5.0×` out)* |
+| **`anon.cpp` Stage 6G-R2 (`2× GPU`, `N=8192`)** | Same plugin via `EnginePool` (`--gpus 0,1`) | **`699.15`** | **`233,871`** | **`125,770`** | **`37,802` / `610,422`** | — |
+| **`anon.cpp` Production (`6× GPU`, `325.6M` rows)** | Live HTTP `/batch_tokens` (`POST` binary wire + Rust `tokenizers` + local `desc` length sort) | **`2,043.9`** *(EN)* / **`1,732`** *(ZH)* | **`680K+`** | **`367K+`** | **`> 1.0M tot tok/s`** | — |
+
+### 4. Host Adapter Overhead (vs. Standalone Native Binaries)
+
+Wrapping the exact same CUDA inference kernels into external `.so` plugins mounted on `anon.cpp`, compared end-to-end against framework-free native binaries on the same RTX 5090 (plus direct `StepProfile` host-overhead breakdown on `Gemma4-E4B-it`):
 
 | Model & Execution Mode (Same RTX 5090) | Wall Time | Prefill Time | Decode Time | Pure Decode TPS | Host / IO Time | vs. Native |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -332,6 +346,7 @@ Wrapping the exact same CUDA inference kernels into external `.so` plugins mount
 | **`Hy-MT3-1.8B` + `anon.cpp`** (`libhymt_anon_plugin.so`) | **13.05 s** | **4.12 s** | **8.77 s** | **91,326 tok/s** | **0.17 s (1.3%)** | **98.41%** |
 | `MiniCPM-V-4.7-35B-A3B` Native `minicpm_bench --mode offline` (`448 16x, B=960, N=1920`) | 12.26 s | 4.82 s | 6.31 s | 38,969 tok/s | 1.12 s | 100.0% |
 | **`MiniCPM-V-4.7-35B-A3B` + `anon.cpp`** (`libminicpm_anon_plugin.so`, same config) | **11.87 s** | **4.58 s** | **6.22 s** | **39,534 tok/s** | **1.07 s** | **103.2%** |
+| **`Gemma4-E4B-it` + `anon.cpp`** (`libgemma4_e4b_anon_plugin.so`, `N=4096`, incl. BPE detok) | **13.77 s** | — | — | **99.14% pure GPU** | **0.098 s (0.71% FW / 0.15% DMA)** | — |
 
 ---
 

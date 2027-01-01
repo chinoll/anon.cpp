@@ -36,7 +36,7 @@
 ```text
 +------------------------------------------------------------------------------+
 |  HTTP / Binary Serving (`HttpServer` + `HttpStreamWriter`)                   |
-|    内置路由: GET /health, /metrics | POST /generate, /generate_bin, /batch   |
+|    内置路由: GET /health, /metrics | POST /generate, /generate_bin, /batch, /batch_tokens |
 |    扩展点 #4: IProtocolAdapter (按需外挂 OpenAI SSE / 私有 RPC / 二进制协议) |
 +--------------------------------------+---------------------------------------+
                                        |
@@ -203,8 +203,8 @@ curl -X POST http://127.0.0.1:8000/generate_bin \
 
 [`docs/optimization_skill/SKILL.md`](docs/optimization_skill/SKILL.md) 提供了一套与框架解耦的推理构建与多轮调优工作流（流程与静态经验分离，按需加载），既可用于配合 `anon.cpp` 快速落地并打磨自定义 `.so` 后端，也可直接用于其他推理框架的算子、GEMM 与调度优化：
 
-- **`workflows/` + `templates/`**：从对照 `transformers` 快速搭建模块化 V1 后端（`Phase 0`），到 `< 40` 行 Profile 硬指标路由（`Phase 1`）、4 维正交发散与单核摸顶后的五层高维跃迁（`Phase 2`）、融合/GEMM/调度三大执行子流程（`Playbook A/B/C`）及 G1–G4 验收与二分排障（`Phase 4`）。
-- **`knowledge/{hardware,layers,general}/`**：按**硬件架构**（跨代指令红线、`SM120` 实测）、**模型层**（`GDN`、`GQA / Gated Attn`、`FFN / MoE / Norm / Head`）与**通用工艺/排障**分目录存放的真实调优与踩坑记录。
+- **`workflows/` + `scripts/probe_env.py`**：一键环境/GPU 探测、对照 `transformers` 搭通 V1 后端（`Phase 0`）、`< 40` 行 Profile 硬指标路由（`Phase 1`）、4 维正交发散与五层高维跃迁（`Phase 2`）、融合/GEMM/功耗墙/调度三大执行子流程（`Playbook A/B/C`）及 `G1–G4` 硬门禁与二分排障（`Phase 4`）。
+- **`knowledge/`**：高密度浓缩**跨代指令红线与 `SM120` Blackwell**（PTX-first SASS、控制字铁律、Viola SM120 工程经验）、**模型层与融合/GEMM 工艺**（`GQA`/`NVFP4 KV`/`Gated Attn`/`GDN`/`MoE`/`CUTLASS 4.x`）及 **`nsys`/`ncu`/SASS 排障速查**。
 
 ---
 
@@ -217,11 +217,14 @@ anon.cpp/
 ├── tests/                      # 单元与端到端回归测试 (stub_plugin 仅用于验证 dlopen ABI 契约)
 ├── examples/
 │   └── backends/               # 独立编译的参考 .so 后端插件示例（通过 dlopen 动态挂载）
+│       ├── gemma4_e4b/         # Gemma4-E4B-it 参考后端插件（SM120 NVFP4 KV、CUTLASS 4.x 融合 GEGLU/Down/OProj、FP8 Embed/PLE）
 │       ├── hymt_1p8b/          # Hy-MT3-1.8B-FP8 参考后端插件（含大小 Batch 路由与 SM120 NVFP4/PDL 核）
 │       └── minicpm_v47_35b/    # MiniCPM-V-4.7-35B-A3B 参考后端插件（含离线权重打包工具 pack_nvfp4）
+├── tools/
+│   └── anon_sass_opt.py        # 严格 Opt-In (ANON_SASS_OPT=0) 的 SM120 cubin SASS 审计与控制字后处理工具
 ├── docs/
 │   ├── EXTENDING.md            # 5 大扩展点详细接口与 OpenAI SSE 适配器外挂示例
-│   └── optimization_skill/     # Agent 后端构建与调优 Workflow Skill (SKILL.md, workflows/, templates/, knowledge/)
+│   └── optimization_skill/     # 高密度后端构建与优化 Skill (SKILL.md, workflows/, knowledge/, scripts/)
 ├── Makefile
 └── CMakeLists.txt
 ```
@@ -321,9 +324,20 @@ anon.cpp/
 > - **[6] `SGLang 0.5.23`**：`python3 -m sglang.launch_server --model-path /path/to/MiniCPM-V-4.7-35B-A3B --trust-remote-code --quantization modelopt_fp4 --moe-runner-backend flashinfer_cutlass --fp4-gemm-backend flashinfer_cutlass --kv-cache-dtype fp8_e4m3 --mamba-ssm-dtype bfloat16 --disable-radix-cache --attention-backend flashinfer --tokenizer-worker-num 4 --mm-processor-worker-num 4 --chunked-prefill-size 4096`（`4x` 额外传入 `--json-model-override-args '{"downsample_mode":"4x"}'`；同卡实测 `--mem-fraction-static 0.90 / C=128` 为 `448/1MP/2MP 16x` 与 `448 4x` 不触发 ViT 激活 OOM 的最大并发，`1MP 4x` 启 `ctx=2560, C=128, mem=0.93`，`2MP 4x` 启 `ctx=3072, C=96, mem=0.93`；`大BS` 表格中的 Prefill / Decode TPS 取自 SGLang 调度器日志各满槽批次中位数）。
 > - **[7] `llama.cpp`（`sm_120a` CUDA 13.2 构建）**：`llama-server -m minicpmv47-35b-a3b-q4.gguf --mmproj mmproj-minicpmv47[-4x]-f16.gguf -ngl 999 -b 4096 -ub 1024 -fa on -cb -ctk q8_0 -ctv q8_0 --metrics`（按各组单槽上下文需求配置最优并发：`1MP 16x` `-np 8 -c 16384`、`2MP 16x` `-np 8 -c 20480`、`448 4x` `-np 8 -c 16384`、`1MP 4x` `-np 4 -c 20480`、`2MP 4x` `-np 4 -c 28672`；`448×448 · 16x` 触发上游 `mtmd/clip.cpp:5230` 断言失败 `expected output 306 tokens, got 289`；`大BS` Prefill / Decode TPS 由 `--metrics` 阶段耗时占比与总墙钟折算）。
 
-### 3. 宿主适配层开销（相对无框架原生二进制）
+### 3. `Gemma4-E4B-it`（真实 DataComp ~64-tok 摘要分布，共享前缀 = 592 tok）
 
-将同一套 CUDA 推理实现封装为外部 `.so` 插件挂载到 `anon.cpp`，在同卡上与无框架原生二进制端到端对比：
+评估集为 4,096 / 8,192 条互不重复真实 DataComp Caption（共享系统+2-Shot 前缀 `592` KV 缓存 token + 独立输入均值 `227.0` tokens + 输出均值 `52–54` tokens，`max_seq_len=1536`，`max_batch=2560`，严格剥离 Warmup）。
+
+| 阶段 / 规模（`RTX 5090`, `SM120`） | 核心配置 | 吞吐 (`cap/s`) | Prefill TPS (`tok/s`) | Decode TPS (`tok/s`) | Output / Total TPS (`tok/s`) | 相对 Stage 1 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Stage 1 基线（单卡，`N=1024`） | BF16 `cuBLASLt` + FlashInfer 0.7.0 (`D=256/512`) | `75.79` | `24,700` | `11,000` | — | `1.00×` |
+| **`anon.cpp` Stage 6G-R2（单卡，`N=4096/8192`）** | `SelAll-NVFP4(MinQKV-4L)` + 真打包 `NVFP4 KV` (`3 CTA/SM`) + `FP8 Embed/PLE` (`5.70 GiB`) + CUTLASS 4.x 融合 `GEGLU/Down/OProj` + `cascade_decode` | **`364.65`** *(`~369` @ 52 out)* | **`119,927`** | **`65,843`** | **`19,708` / `320K+`** | **`4.88×`** *(`~5.0×` out)* |
+| **`anon.cpp` Stage 6G-R2（双卡，`N=8192`）** | 同插件挂载 `EnginePool` (`--gpus 0,1`) | **`699.15`** | **`233,871`** | **`125,770`** | **`37,802` / `610,422`** | — |
+| **`anon.cpp` 生产全量（6 卡，`3.256 亿`行）** | 在线 HTTP `/batch_tokens` 裸二进制协议 + 客户端 Rust `tokenizers` + 局部降序排序 `desc` | **`2,043.9`** *(英)* / **`1,732`** *(中)* | **`680K+`** | **`367K+`** | **`> 1.0M tot tok/s`** | — |
+
+### 4. 宿主适配层开销（相对无框架原生二进制）
+
+将同一套 CUDA 推理实现封装为外部 `.so` 插件挂载到 `anon.cpp`，在同卡上与无框架原生二进制端到端对比（附 `Gemma4-E4B-it` `StepProfile` 精准框架拆解）：
 
 | 模型与运行方式（同卡 RTX 5090） | 总墙钟耗时 | Prefill 耗时 | Decode 耗时 | 纯 Decode TPS | 框架/IO 耗时 | 相对原生 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -331,6 +345,7 @@ anon.cpp/
 | **`Hy-MT3-1.8B` + `anon.cpp`** (`libhymt_anon_plugin.so`) | **13.05 s** | **4.12 s** | **8.77 s** | **91,326 tok/s** | **0.17 s (1.3%)** | **98.41%** |
 | `MiniCPM-V-4.7-35B-A3B` 原生 `minicpm_bench --mode offline` (`448 16x, B=960, N=1920`) | 12.26 s | 4.82 s | 6.31 s | 38,969 tok/s | 1.12 s | 100.0% |
 | **`MiniCPM-V-4.7-35B-A3B` + `anon.cpp`** (`libminicpm_anon_plugin.so`, 同配) | **11.87 s** | **4.58 s** | **6.22 s** | **39,534 tok/s** | **1.07 s** | **103.2%** |
+| **`Gemma4-E4B-it` + `anon.cpp`** (`libgemma4_e4b_anon_plugin.so`, `N=4096`, 含 BPE Detok) | **13.77 s** | — | — | **99.14% 纯 GPU** | **0.098 s (0.71% 框架 / 0.15% DMA)** | — |
 
 ---
 
