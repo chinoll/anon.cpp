@@ -1680,6 +1680,499 @@ void test_scheduler_deque_and_buckets() {
               << fifo_10k_ms << " ms + SPT/LPT/prio requeue + int64 max_kv_len)\n";
 }
 
+void test_http_fifo_connection_queue() {
+    struct NoopBackend final : public IModelBackend {
+        ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+            ModelCapabilities c;
+            c.model_name = "fifo-mock";
+            c.vocab_size = 64;
+            c.max_seq_len = rt.max_seq_len;
+            c.max_slots = rt.max_batch_size;
+            c.kv_management = KvManagement::BackendManaged;
+            return c;
+        }
+        void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.assign(b.items.size(), 2);
+        }
+        void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.assign(static_cast<size_t>(b.active_batch), 2);
+        }
+    };
+
+    RuntimeConfig rt;
+    rt.max_batch_size = 4;
+    rt.max_seq_len = 64;
+    EnginePool pool(rt, []() { return std::make_unique<NoopBackend>(); });
+    pool.start();
+
+    HttpServerConfig hcfg;
+    hcfg.host = "127.0.0.1";
+    hcfg.port = 0;
+    hcfg.io_threads = 1;
+    HttpServer server(pool, hcfg);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool hold_entered = false;
+    bool release_hold = false;
+    std::vector<int> served_order;
+
+    server.add_route("GET", "/hold", [&](const HttpRequest&) {
+        std::unique_lock<std::mutex> lk(mu);
+        hold_entered = true;
+        cv.notify_all();
+        cv.wait(lk, [&]() { return release_hold; });
+        HttpResponse r;
+        r.body = "ok";
+        return r;
+    });
+    for (int id = 1; id <= 3; ++id) {
+        server.add_route("GET", "/seq" + std::to_string(id), [&, id](const HttpRequest&) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                served_order.push_back(id);
+            }
+            HttpResponse r;
+            r.body = std::to_string(id);
+            return r;
+        });
+    }
+
+    int port = server.start();
+
+    std::thread holder([&]() {
+        std::string resp = http_request_raw(port, build_http("GET", "/hold"));
+        CHECK(resp.find("200 OK") != std::string::npos);
+    });
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&]() { return hold_entered; }));
+    }
+
+    auto open_and_send = [&](int id) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(fd >= 0);
+        timeval tv{};
+        tv.tv_sec = 5;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        CHECK(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        std::string req = build_http("GET", "/seq" + std::to_string(id));
+        size_t sent = 0;
+        while (sent < req.size()) {
+            ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, 0);
+            CHECK(n > 0);
+            sent += static_cast<size_t>(n);
+        }
+        return fd;
+    };
+
+    std::vector<int> fds;
+    for (int id = 1; id <= 3; ++id) {
+        fds.push_back(open_and_send(id));
+        // Allow accept_loop() to accept and push each socket into conn_queue_ while the sole worker is blocked.
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        release_hold = true;
+    }
+    cv.notify_all();
+    holder.join();
+
+    for (int fd : fds) {
+        std::string resp;
+        char buf[256];
+        while (true) {
+            ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            resp.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
+        CHECK(resp.find("200 OK") != std::string::npos);
+    }
+
+    server.stop();
+    pool.stop();
+
+    CHECK((served_order == std::vector<int>{1, 2, 3}));
+    std::cout << "[PASS] test_http_fifo_connection_queue (FIFO accept queue ordering under single worker)\n";
+}
+
+
+void test_http_shutdown_concurrency() {
+    struct NoopBackend final : public IModelBackend {
+        ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+            ModelCapabilities c;
+            c.model_name = "shutdown-mock";
+            c.vocab_size = 64;
+            c.max_seq_len = rt.max_seq_len;
+            c.max_slots = rt.max_batch_size;
+            c.kv_management = KvManagement::BackendManaged;
+            return c;
+        }
+        void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.assign(b.items.size(), 2);
+        }
+        void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.assign(static_cast<size_t>(b.active_batch), 2);
+        }
+    };
+
+    RuntimeConfig rt;
+    rt.max_batch_size = 4;
+    rt.max_seq_len = 64;
+    EnginePool pool(rt, []() { return std::make_unique<NoopBackend>(); });
+    pool.start();
+
+    // Never-started wait()/stop() must return immediately.
+    {
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        HttpServer idle(pool, hcfg);
+        idle.wait();
+        idle.stop();
+    }
+
+    // Repeated rapid start + concurrent wait()/stop()/stop() stress (exercises conn_cv_ & accept join races).
+    for (int iter = 0; iter < 25; ++iter) {
+        HttpServerConfig hcfg;
+        hcfg.host = "127.0.0.1";
+        hcfg.port = 0;
+        hcfg.io_threads = 4;
+        HttpServer server(pool, hcfg);
+        int port = server.start();
+        CHECK(port > 0);
+        CHECK(server.is_running());
+
+        std::atomic<bool> go{false};
+        std::thread waiter([&]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            server.wait();
+        });
+        std::thread stopper1([&]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            server.stop();
+        });
+        std::thread stopper2([&]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            server.stop();
+        });
+        go.store(true, std::memory_order_release);
+
+        waiter.join();
+        stopper1.join();
+        stopper2.join();
+
+        CHECK(!server.is_running());
+        server.stop(); // idempotent sequential stop
+    }
+
+    pool.stop();
+    std::cout << "[PASS] test_http_shutdown_concurrency (25x rapid start + concurrent wait/stop/stop)\n";
+}
+
+
+void test_scheduler_pre_admit_error_isolation_and_shutdown() {
+    struct FaultyMediaMockBackend final : public IModelBackend {
+        struct Tag {
+            bool fail_estimate = false;
+        };
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool in_slow_prepare = false;
+        bool allow_slow_finish = false;
+        mutable std::atomic<int> estimate_throws{0};
+        std::vector<int> step_counts;
+
+        ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+            step_counts.assign(static_cast<size_t>(rt.max_batch_size), 0);
+            ModelCapabilities c;
+            c.model_name = "faulty-media-mock";
+            c.vocab_size = 128;
+            c.max_seq_len = rt.max_seq_len;
+            c.page_size = 4;
+            c.kv_management = KvManagement::FrameworkPaged;
+            c.num_kv_pages = 32;
+            c.max_slots = rt.max_batch_size;
+            c.supports_vision = true;
+            c.supports_prefix_cache = true;
+            return c;
+        }
+        std::shared_ptr<void> prepare_media(
+            const std::vector<DecodedImage>&,
+            const std::vector<std::vector<uint8_t>>& raw_media,
+            std::vector<int32_t>&) override {
+            if (!raw_media.empty() && !raw_media[0].empty()) {
+                uint8_t tag = raw_media[0][0];
+                if (tag == 'B') {
+                    throw std::runtime_error("corrupt image payload");
+                }
+                if (tag == 'E') {
+                    auto t = std::make_shared<Tag>();
+                    t->fail_estimate = true;
+                    return t;
+                }
+                if (tag == 'S') {
+                    std::unique_lock<std::mutex> lk(mu);
+                    in_slow_prepare = true;
+                    cv.notify_all();
+                    cv.wait(lk, [&]() { return allow_slow_finish; });
+                }
+            }
+            return std::make_shared<Tag>();
+        }
+        int estimate_effective_prefill_tokens(
+            int uncached_prompt_tokens,
+            const std::shared_ptr<void>& media) const override {
+            if (media) {
+                auto t = std::static_pointer_cast<Tag>(media);
+                if (t->fail_estimate) {
+                    estimate_throws.fetch_add(1, std::memory_order_relaxed);
+                    throw std::runtime_error("invalid vision token estimate");
+                }
+            }
+            return uncached_prompt_tokens;
+        }
+        void on_slot_allocated(int32_t slot_id) override {
+            if (slot_id >= 0 && slot_id < static_cast<int>(step_counts.size())) step_counts[slot_id] = 0;
+        }
+        void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.resize(b.items.size());
+            for (size_t i = 0; i < b.items.size(); ++i) {
+                step_counts[b.items[i].slot_id] = 1;
+                out[i] = 7;
+            }
+        }
+        void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+            out.resize(static_cast<size_t>(b.active_batch));
+            for (int i = 0; i < b.active_batch; ++i) {
+                int s = b.slot_ids[i];
+                ++step_counts[s];
+                out[i] = (step_counts[s] >= 2) ? 2 : 7;
+            }
+        }
+    };
+
+    // 1. Mixed valid + bad-media batch, chunk_ready + admission estimate error, and healthy follow-up
+    {
+        ModelConfig mcfg;
+        mcfg.eos_token_ids = {2};
+        RuntimeConfig rt;
+        rt.max_batch_size = 4;
+        rt.max_seq_len = 128;
+        rt.page_size = 4;
+        rt.enable_prefix_cache = true;
+        rt.refill_watermark = 1;
+
+        auto be = std::make_unique<FaultyMediaMockBackend>();
+        auto* be_ptr = be.get();
+        InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+        runtime.start();
+        CHECK(runtime.register_shared_prefix({10, 11, 12, 13}));
+        const int64_t free_after_prefix = runtime.metrics().free_kv_pages;
+        CHECK(free_after_prefix == 31);
+
+        // Mixed batch: req0 throws in media_prep_loop, req1 succeeds
+        std::vector<GenerationRequest> batch(2);
+        batch[0].prompt_tokens = {10, 11, 12, 13, 20};
+        batch[0].raw_media = {{'B', 'A', 'D'}};
+        batch[0].params.max_new_tokens = 8;
+
+        batch[1].prompt_tokens = {10, 11, 12, 13, 21};
+        batch[1].params.max_new_tokens = 8;
+
+        auto res = runtime.generate_batch(std::move(batch));
+        CHECK(res.size() == 2);
+        CHECK(res[0].finish_reason == FinishReason::Error);
+        CHECK(res[0].completion_tokens == 0);
+        CHECK(res[1].finish_reason == FinishReason::Stop);
+        CHECK(res[1].completion_tokens == 2);
+
+        // Exercise BOTH chunk_ready predicate (requires another media inflight) and admission estimate throw
+        {
+            GenerationResult slow_ok;
+            std::thread slow_th([&]() {
+                GenerationRequest sreq;
+                sreq.prompt_tokens = {10, 11, 12, 13, 24};
+                sreq.raw_media = {{'S', 'L', 'O', 'W'}};
+                sreq.params.max_new_tokens = 8;
+                slow_ok = runtime.generate_sync(std::move(sreq));
+            });
+            {
+                std::unique_lock<std::mutex> lk(be_ptr->mu);
+                CHECK(be_ptr->cv.wait_for(lk, std::chrono::seconds(5), [&]() { return be_ptr->in_slow_prepare; }));
+            }
+
+            // Directly pass a pre-tagged prepared_media handle so it enters pending_ while slow_th keeps media_inflight > 0.
+            auto bad_tag = std::make_shared<FaultyMediaMockBackend::Tag>();
+            bad_tag->fail_estimate = true;
+            GenerationRequest bad_est;
+            bad_est.prompt_tokens = {10, 11, 12, 13, 22};
+            bad_est.prepared_media = bad_tag;
+            bad_est.params.max_new_tokens = 8;
+            auto er = runtime.generate_sync(std::move(bad_est));
+            CHECK(er.finish_reason == FinishReason::Error);
+            CHECK(er.completion_tokens == 0);
+            // Both chunk_ready predicate and admission should have caught the throw (count >= 2).
+            CHECK(be_ptr->estimate_throws.load() >= 2);
+
+            {
+                std::lock_guard<std::mutex> lk(be_ptr->mu);
+                be_ptr->allow_slow_finish = true;
+            }
+            be_ptr->cv.notify_all();
+            slow_th.join();
+            CHECK(slow_ok.finish_reason == FinishReason::Stop);
+            CHECK(slow_ok.completion_tokens == 2);
+        }
+
+        // Follow-up valid request confirms runtime and KV pool remain completely healthy
+        {
+            GenerationRequest ok_req;
+            ok_req.prompt_tokens = {10, 11, 12, 13, 23};
+            ok_req.params.max_new_tokens = 8;
+            auto ok = runtime.generate_sync(std::move(ok_req));
+            CHECK(ok.finish_reason == FinishReason::Stop);
+            CHECK(ok.completion_tokens == 2);
+        }
+
+        for (int spin = 0; spin < 100; ++spin) {
+            auto m = runtime.metrics();
+            if (m.active_slots == 0 && m.queued_requests == 0 && m.free_kv_pages == free_after_prefix) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        auto m = runtime.metrics();
+        CHECK(m.active_slots == 0);
+        CHECK(m.queued_requests == 0);
+        CHECK(m.free_kv_pages == free_after_prefix);
+        CHECK(m.kv_preemptions == 0);
+        CHECK(m.completed_requests == 5);
+
+        runtime.stop();
+    }
+
+    // 2. Deterministic shutdown race (zero-sleep ordering):
+    //    Park a pending text request via custom policy so its Cancelled callback proves worker_ drained pending_,
+    //    while slow media S1 is blocked in prepare_media and S2 sits in raw_media_pending_.
+    {
+        struct ParkAllPolicy final : public ISchedulerPolicy {
+            bool should_admit_prefill(const SchedulerStateView&, const RuntimeConfig&) const override {
+                return false;
+            }
+            void order_pending(std::vector<GenerationRequest>&, const RuntimeConfig&) const override {}
+        };
+
+        ModelConfig mcfg;
+        mcfg.eos_token_ids = {2};
+        RuntimeConfig rt;
+        rt.max_batch_size = 4;
+        rt.max_seq_len = 128;
+        rt.page_size = 4;
+
+        auto be = std::make_unique<FaultyMediaMockBackend>();
+        auto* be_ptr = be.get();
+        InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>(),
+                                 nullptr, std::make_unique<ParkAllPolicy>());
+        runtime.start();
+
+        std::mutex ev_mu;
+        std::condition_variable ev_cv;
+        FinishReason s1_reason = FinishReason::None;
+        FinishReason s2_reason = FinishReason::None;
+        FinishReason parked_reason = FinishReason::None;
+
+        // S1: blocks inside media_prep_loop()
+        {
+            GenerationRequest r1;
+            r1.prompt_tokens = {1, 2, 3};
+            r1.raw_media = {{'S', '1'}};
+            r1.params.max_new_tokens = 8;
+            r1.on_token = [&](const TokenEvent& ev) {
+                if (ev.is_finished) {
+                    std::lock_guard<std::mutex> lk(ev_mu);
+                    s1_reason = ev.finish_reason;
+                    ev_cv.notify_all();
+                }
+            };
+            runtime.submit_async(std::move(r1));
+        }
+        {
+            std::unique_lock<std::mutex> lk(be_ptr->mu);
+            CHECK(be_ptr->cv.wait_for(lk, std::chrono::seconds(5), [&]() { return be_ptr->in_slow_prepare; }));
+        }
+
+        // S2: queued behind S1 in raw_media_pending_ (media_inflight == 2)
+        {
+            GenerationRequest r2;
+            r2.prompt_tokens = {1, 2, 3};
+            r2.raw_media = {{'O', 'K'}};
+            r2.params.max_new_tokens = 8;
+            r2.on_token = [&](const TokenEvent& ev) {
+                if (ev.is_finished) {
+                    std::lock_guard<std::mutex> lk(ev_mu);
+                    s2_reason = ev.finish_reason;
+                    ev_cv.notify_all();
+                }
+            };
+            runtime.submit_async(std::move(r2));
+        }
+
+        // Parked text request in pending_ (can only be cancelled by worker_loop's exit drain!)
+        {
+            GenerationRequest rp;
+            rp.prompt_tokens = {1, 2, 3};
+            rp.params.max_new_tokens = 8;
+            rp.on_token = [&](const TokenEvent& ev) {
+                if (ev.is_finished) {
+                    std::lock_guard<std::mutex> lk(ev_mu);
+                    parked_reason = ev.finish_reason;
+                    ev_cv.notify_all();
+                }
+            };
+            runtime.submit_async(std::move(rp));
+        }
+
+        std::thread stopper([&]() { runtime.stop(); });
+
+        // Deterministically wait until worker_loop() has drained pending_ and cancelled rp.
+        {
+            std::unique_lock<std::mutex> lk(ev_mu);
+            CHECK(ev_cv.wait_for(lk, std::chrono::seconds(5), [&]() {
+                return parked_reason != FinishReason::None;
+            }));
+        }
+        CHECK(parked_reason == FinishReason::Cancelled);
+
+        // Now release S1 AFTER worker_loop() has already drained pending_!
+        {
+            std::lock_guard<std::mutex> lk(be_ptr->mu);
+            be_ptr->allow_slow_finish = true;
+        }
+        be_ptr->cv.notify_all();
+
+        {
+            std::unique_lock<std::mutex> lk(ev_mu);
+            CHECK(ev_cv.wait_for(lk, std::chrono::seconds(5), [&]() {
+                return s1_reason != FinishReason::None && s2_reason != FinishReason::None;
+            }));
+        }
+        stopper.join();
+
+        CHECK(s1_reason == FinishReason::Cancelled);
+        CHECK(s2_reason == FinishReason::Cancelled);
+        CHECK(runtime.metrics().queued_requests == 0);
+    }
+
+    std::cout << "[PASS] test_scheduler_pre_admit_error_isolation_and_shutdown (media/chunk_ready/estimate errors + deterministic shutdown drain)\n";
+}
+
 #ifdef ANON_ENABLE_CUDA
 void test_cuda_runtime_module() {
     int count = 0;
@@ -1760,6 +2253,9 @@ int main(int argc, char** argv) {
         test_zero_preemption_kv_reservation();
         test_batch_pipeline_routing();
         test_scheduler_deque_and_buckets();
+        test_http_fifo_connection_queue();
+        test_http_shutdown_concurrency();
+        test_scheduler_pre_admit_error_isolation_and_shutdown();
 #ifdef ANON_ENABLE_CUDA
         test_cuda_runtime_module();
 #endif

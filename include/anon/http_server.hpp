@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -135,7 +136,7 @@ private:
 
     std::mutex conn_mu_;
     std::condition_variable conn_cv_;
-    std::vector<int> conn_queue_;
+    std::deque<int> conn_queue_;
     std::vector<std::thread> io_workers_;
 
     std::unordered_map<std::string, RouteHandler> custom_routes_;

@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -109,16 +110,20 @@ void HttpServer::mount_adapter(IProtocolAdapter& adapter) {
 }
 
 int HttpServer::start() {
-    if (running_.exchange(true)) return bound_port_;
+    {
+        std::lock_guard<std::mutex> lk(conn_mu_);
+        if (running_.load(std::memory_order_acquire) || listen_fd_ >= 0) {
+            return bound_port_;
+        }
+    }
 
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) {
-        running_.store(false);
+    int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
         throw std::runtime_error("HTTP server: socket() failed");
     }
 
     int opt = 1;
-    ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -126,31 +131,41 @@ int HttpServer::start() {
     if (cfg_.host.empty() || cfg_.host == "0.0.0.0") {
         addr.sin_addr.s_addr = INADDR_ANY;
     } else if (::inet_pton(AF_INET, cfg_.host.c_str(), &addr.sin_addr) <= 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-        running_.store(false);
+        ::close(lfd);
         throw std::runtime_error("HTTP server: invalid bind host " + cfg_.host);
     }
 
-    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         int err = errno;
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-        running_.store(false);
+        ::close(lfd);
         throw std::runtime_error("HTTP server: bind() failed errno=" + std::to_string(err));
     }
 
     socklen_t alen = sizeof(addr);
-    bound_port_ = (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &alen) == 0)
-                      ? ntohs(addr.sin_port)
-                      : cfg_.port;
+    int bport = (::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0)
+                    ? ntohs(addr.sin_port)
+                    : cfg_.port;
 
-    if (::listen(listen_fd_, cfg_.max_connections) < 0) {
-        ::close(listen_fd_);
-        listen_fd_ = -1;
-        running_.store(false);
+    if (::listen(lfd, cfg_.max_connections) < 0) {
+        ::close(lfd);
         throw std::runtime_error("HTTP server: listen() failed");
     }
+
+    int flags = ::fcntl(lfd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(lfd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        int err = errno;
+        ::close(lfd);
+        throw std::runtime_error("HTTP server: fcntl(O_NONBLOCK) failed errno=" + std::to_string(err));
+    }
+
+    std::lock_guard<std::mutex> lk(conn_mu_);
+    if (running_.load(std::memory_order_acquire) || listen_fd_ >= 0) {
+        ::close(lfd);
+        return bound_port_;
+    }
+    listen_fd_ = lfd;
+    bound_port_ = bport;
+    running_.store(true, std::memory_order_release);
 
     int nt = std::max(1, cfg_.io_threads);
     io_workers_.reserve(static_cast<size_t>(nt));
@@ -159,11 +174,13 @@ int HttpServer::start() {
             while (true) {
                 int cfd = -1;
                 {
-                    std::unique_lock<std::mutex> lk(conn_mu_);
-                    conn_cv_.wait(lk, [this]() { return !running_.load() || !conn_queue_.empty(); });
-                    if (!running_.load() && conn_queue_.empty()) return;
-                    cfd = conn_queue_.back();
-                    conn_queue_.pop_back();
+                    std::unique_lock<std::mutex> wlk(conn_mu_);
+                    conn_cv_.wait(wlk, [this]() {
+                        return !running_.load(std::memory_order_acquire) || !conn_queue_.empty();
+                    });
+                    if (!running_.load(std::memory_order_acquire) && conn_queue_.empty()) return;
+                    cfd = conn_queue_.front();
+                    conn_queue_.pop_front();
                 }
                 handle_client(cfd);
             }
@@ -175,35 +192,60 @@ int HttpServer::start() {
 }
 
 void HttpServer::wait() {
-    if (accept_thread_.joinable()) accept_thread_.join();
+    std::unique_lock<std::mutex> lk(conn_mu_);
+    conn_cv_.wait(lk, [this]() {
+        return !running_.load(std::memory_order_acquire) && listen_fd_ < 0;
+    });
 }
 
+// Must be called from an external thread (not from inside a route handler on an io_worker).
 void HttpServer::stop() {
-    if (!running_.exchange(false)) return;
-    if (listen_fd_ >= 0) {
-        ::shutdown(listen_fd_, SHUT_RDWR);
-        ::close(listen_fd_);
-        listen_fd_ = -1;
+    int lfd = -1;
+    {
+        std::unique_lock<std::mutex> lk(conn_mu_);
+        if (!running_.load(std::memory_order_acquire)) {
+            conn_cv_.wait(lk, [this]() { return listen_fd_ < 0; });
+            return;
+        }
+        running_.store(false, std::memory_order_release);
+        lfd = listen_fd_;
     }
     conn_cv_.notify_all();
+
+    if (lfd >= 0) {
+        ::shutdown(lfd, SHUT_RDWR);
+    }
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (lfd >= 0) {
+        ::close(lfd);
+    }
     for (auto& th : io_workers_) {
         if (th.joinable()) th.join();
     }
     io_workers_.clear();
+
     {
         std::lock_guard<std::mutex> lk(conn_mu_);
         for (int fd : conn_queue_) ::close(fd);
         conn_queue_.clear();
+        listen_fd_ = -1;
     }
+    conn_cv_.notify_all();
 }
 
 void HttpServer::accept_loop() {
-    while (running_.load()) {
+    while (running_.load(std::memory_order_acquire)) {
         pollfd pfd{};
         pfd.fd = listen_fd_;
         pfd.events = POLLIN;
-        if (::poll(&pfd, 1, 100) <= 0) continue;
+        int pr = ::poll(&pfd, 1, 100);
+        if (pr <= 0) continue;
+        if (!running_.load(std::memory_order_acquire)) break;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            if (!running_.load(std::memory_order_acquire)) break;
+            continue;
+        }
+        if (!(pfd.revents & POLLIN)) continue;
 
         sockaddr_in cli{};
         socklen_t clen = sizeof(cli);
@@ -219,6 +261,10 @@ void HttpServer::accept_loop() {
 
         {
             std::lock_guard<std::mutex> lk(conn_mu_);
+            if (!running_.load(std::memory_order_acquire)) {
+                ::close(cfd);
+                break;
+            }
             conn_queue_.push_back(cfd);
         }
         conn_cv_.notify_one();

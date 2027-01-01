@@ -31,16 +31,6 @@ LIB_DEPS := $(LIB_OBJS:.o=.d)
 
 .PHONY: all clean test sass-audit sass-opt
 
-# Opt-in SM120 post-compile SASS audit / safe control-word optimizer (disabled by default!)
-PYTHON ?= python3
-sass-audit:
-	@test -n "$(TARGET)" || { echo "Usage: make sass-audit TARGET=path/to/plugin.o"; exit 1; }
-	$(PYTHON) tools/anon_sass_opt.py --audit "$(TARGET)"
-
-sass-opt:
-	@test -n "$(TARGET)" || { echo "Usage: make sass-opt TARGET=path/to/plugin.o"; exit 1; }
-	$(PYTHON) tools/anon_sass_opt.py --patch "$(TARGET)"
-
 -include $(LIB_DEPS)
 
 all: $(BUILD_DIR)/libanon.a $(BUILD_DIR)/libanon.so $(BUILD_DIR)/anon_server
@@ -69,6 +59,16 @@ $(BUILD_DIR)/test_framework: tests/test_framework.cpp $(BUILD_DIR)/libanon.a $(B
 
 test: $(BUILD_DIR)/test_framework $(BUILD_DIR)/libtest_stub_plugin.so
 	./$(BUILD_DIR)/test_framework ./$(BUILD_DIR)/libtest_stub_plugin.so
+
+# Opt-in SM120 post-compile SASS audit / safe control-word optimizer (disabled by default!)
+PYTHON ?= python3
+sass-audit:
+	@test -n "$(TARGET)" || { echo "Usage: make sass-audit TARGET=path/to/plugin.o"; exit 1; }
+	$(PYTHON) tools/anon_sass_opt.py --audit "$(TARGET)"
+
+sass-opt:
+	@test -n "$(TARGET)" || { echo "Usage: make sass-opt TARGET=path/to/plugin.o"; exit 1; }
+	$(PYTHON) tools/anon_sass_opt.py --patch "$(TARGET)"
 
 clean:
 	rm -rf $(BUILD_DIR)
