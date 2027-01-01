@@ -59,7 +59,7 @@ Phase 4 (G1安全/0-Spill · G2独占热稳态 · G3多样本直读质检 · G4�
 2. **单变量 + 证伪优先 + 防死循环**：每轮只改 1 个变量；写完整代码前必先跑 ≤10 分钟探针（20–32 样本精度扫描 / 单核 microbench + `ptxas -v`）；候选假设须覆盖 ≥3 正交维度（`[Alg/Prec]`、`[GEMM/ISA]`、`[Fusion/Mem]`、`[Pipe/Sched]`），同一 `(Target, Axis)` 连续 2 轮收益 `< 2%` 或失败即标 `EXHAUSTED` 强制切维。
 3. **纯净热稳态测速**：独占空闲 GPU，剥离 Warmup 后连续满载 `>= 5s`，`N >= 2 × max_batch` 100% 唯一真实分布样本（MoE 必 `--diverse`，防重复样本触发假缓存/假 L2 命中）；分列汇报 `Prefill TPS / Decode TPS / Wall TPS / FW% / TTFT / dmon W & MHz`；监控 `total_output_tokens`（±2% 内，防早吐 EOS 伪提速）。
 4. **直接人工/脚本核验质量，拒绝重型慢裁判**：在 `N=20..120` Holdout 集上直接对比 BF16 Golden 导出差异项（颜色/数字/占位符/8-gram `MaxRep < 0.25`）并**直接肉眼审读最低 F1 / 差异样本**，不要为评几十条输出拉起 27B/12B 裁判模型浪费数分钟且易漏细节。
-5. **零溢栈与奇数边界清零**：所有热核强制 `0 B STACK / 0 spill`（CUTLASS Cooperative 核例外须实证 `<0.2%` 影响）；`compute-sanitizer` 四件套必测奇数尺寸（`M=17,51,137`, `L=1,15,16,17`）与 CUDA Graph 全绿。
+5. **零溢栈、资源红线与奇数边界清零**：所有热核强制 `0 B STACK / 0 spill`（CUTLASS Cooperative 核例外须实证 `<0.2%` 影响）、显式 `__launch_bounds__(T, minBlocks)`、跨架构复核寄存器天花板/Occupancy 悬崖与 `.cubin` I-Cache 体积（单核 `> 128 KiB` 告警）；`compute-sanitizer` 四件套必测奇数尺寸（`M=17,51,137`, `L=1,15,16,17`）与 CUDA Graph 全绿。
 6. **诚实归因，不恋战**：手写核热稳态打不赢调优 `cuBLASLt`、或融合/降精出现哪怕 `+0.5 ms` 倒退或单条真幻觉，立即回滚并把工具级根因记入 `opt_state/dead_ends.md`。
 
 ---

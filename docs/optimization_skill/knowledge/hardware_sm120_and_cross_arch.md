@@ -25,9 +25,9 @@
 - **真实算力分级（全部 FP32 累加）**：
   - **BF16 `HMMA.16816.F32`**：消费卡砍半锁死 **`209.5 TF`** (`512 F/clk/SM`) — 仅作 Golden/极小锚点。
   - **普通 Per-Tensor FP8 (`QMMA` / `qqtst`)**：`419–705 TF` — 跑不满硅片上限。
-  - **✅ MXFP8 `QMMA.SF.16832.F32.E4M3.E4M3.E8`**：未限速满血 **`838.2 TF`** (`2,048 F/clk/SM`；600W 满载实测 `622–796 TF`，纯寄存器微基准 `1,016.7 TF`，真实 FP32 累加 `rel_L2=2.62e-7`)。
-  - **✅ NVFP4 `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3`**：满血 **`1,676.4 TF`** (`4,096 F/clk/SM`；大矩阵 cuBLASLt 实测 **`1,368–1,452 TF`**！注意双操作数必同为 FP4，混 FP8×FP4 退回 838T)。
-  - **重要经验边界**：大矩阵（35B / Gemma4）上 MXFP8/NVFP4 全面大胜；窄 `K=2048` 小模型（1.8B）连续批处理中，动态 32-elem `UE8M0` 量化微开销可能略亏于静态 Per-Tensor FP8（`-1.3%`），须端到端实测裁决（也可用 `2.3 MiB` 全 `0x7F` 的共享 `d_sf_ones_ue8m0` 零损复用官方静态 FP8 权重解锁 `QMMA.SF`）。
+  - **✅ MXFP8 `QMMA.SF.16832.F32.E4M3.E4M3.E8`**：未限速满血 **`838.2 TF`**（`2,048 F/clk/SM`，原生 FP32 累加）。
+  - **✅ NVFP4 `OMMA.SF.16864.F32.E2M1.E2M1.UE4M3`**：满血 **`1,676.4 TF`**（`4,096 F/clk/SM`；注意双操作数必同为 FP4，混 FP8×FP4 退回 838T）。
+  - **重要经验边界**：大矩阵模型上 MXFP8/NVFP4 全面占优；窄 `K` 小模型连续批处理中，动态 32-elem `UE8M0` 量化微开销可能略亏于静态 Per-Tensor FP8，须端到端实测裁决（也可用全 `0x7F` 的共享 `d_sf_ones_ue8m0` 零损复用官方静态 FP8 权重解锁 `QMMA.SF`）。
 
 ---
 
@@ -79,20 +79,20 @@ __device__ __forceinline__ void sm120_fp4x8_to_half2x4(
 ## 4. PTX-First SASS 瘦身手册 & SM120 控制字硬铁律（实机 `nvdisasm` 验真）
 
 ### A. 100% 可在 CUDA / PTX 源码级清零的 SASS 冗余
-1. **打包解包消 `LOP3/SHF/PRMT`**：替换单字节 `__nv_cvt_fp4x2_to_halfraw2` 为 4 字节打包 PTX + `cvt.rn.satfinite.e4m3x2.f16x2` → 编出原生 `F2FP.UNPACK_B / UNPACK_B_MERGE_C`（实测 `LOP3 -50`, `SHF -48`, `PRMT 96→2`）。
-2. **FP16 直乘全局缩放**：2 次幂常量（如 `0.03125f`）直接 `F2FP.E4M3` + `HMUL2`（2 指令，干掉 FP32 4 指令绕路）。
-3. **清零隐蔽 `STACK:32`**：Softmax 等处的动态小下标 `m[gp*2+sub]` 改静态三目 `(sub==0)?m[0]:m[1]`（`STL/LDL 18→0`）。
-4. **模板裁剪死分支**：`template <bool HasCascade>` 裁掉 `~600` 条死代码（Prefill 指令 `-30%`）。
-5. **近似倒数/双曲正切消 Denorm 守卫**：内联 `rcp.approx.ftz.f32` / `rsqrt.approx.ftz.f32` / `tanh.approx.f32` + `--prec-div=false --prec-sqrt=false`（`MUFU.RCP 6–10 → 2`，`Denrm 19 → 0`）。
-6. **大 Epilogue `#pragma unroll 1` 控代码膨胀**：CUTLASS 融合核体积直降 **`-32% ~ -42%`**（`132→76 KiB`），护住 I-Cache。
+1. **打包解包消 `LOP3/SHF/PRMT`**：替换单字节 `__nv_cvt_fp4x2_to_halfraw2` 为 4 字节打包 PTX + `cvt.rn.satfinite.e4m3x2.f16x2` → 编出原生 `F2FP.UNPACK_B / UNPACK_B_MERGE_C`，大幅消除位操作冗余。
+2. **FP16 直乘全局缩放**：2 次幂常量直接 `F2FP.E4M3` + `HMUL2`（2 指令，干掉 FP32 4 指令绕路）。
+3. **清零隐蔽 `STACK` 溢出**：Softmax 等处的动态小下标 `m[gp*2+sub]` 改静态三目 `(sub==0)?m[0]:m[1]`，彻底消除 `STL/LDL`。
+4. **模板裁剪死分支**：`template <bool HasCascade>` 裁掉无关路径死代码，显著缩减指令体量。
+5. **近似倒数/双曲正切消 Denorm 守卫**：内联 `rcp.approx.ftz.f32` / `rsqrt.approx.ftz.f32` / `tanh.approx.f32` + `--prec-div=false --prec-sqrt=false`，大幅削减 `MUFU.RCP` 与 Denorm 守卫指令。
+6. **大 Epilogue `#pragma unroll 1` 控代码膨胀**：大幅缩减 CUTLASS 融合核代码体积，护住 I-Cache。
 7. **极简同步**：`D<=2560` 轻量核用单 Warp 0-SMEM 0-sync；Prefill 用 `cp.async.wait<0>()` + 单 `__syncthreads()` 同时完结读者与发布下阶段；CUTLASS 消费者用 `NamedBarrier::sync(256)` 绝不卡死 TMA Producer。
 
 ### B. 仅 SASS 级可控的行为与控制字安全红线（`tools/anon_sass_opt.py` v3，**默认关闭 `ANON_SASS_OPT=0`**）
-- PTX 无法触及：`QMMA` 间 `@!UPT UIADD3` 假 NOP、128-bit 上 64-bit Stall/Yield/DepBar/`.reuse` 位、物理寄存器 `R%4` Bank 分配与独立 `NOP` 垫片；实证 PTX-first 已收割绝大部分收益（SASS 补丁再赚仅 `~0.26%`），仅作严格 Opt-In 审计与终局微调。
+- PTX 无法触及：`QMMA` 间 `@!UPT UIADD3` 假 NOP、128-bit 上 64-bit Stall/Yield/DepBar/`.reuse` 位、物理寄存器 `R%4` Bank 分配与独立 `NOP` 垫片；PTX-first 已收割绝大部分收益（SASS 补丁边际收益极微），仅作严格 Opt-In 审计与终局微调。
 - **4 条 SM120 控制字硬红线（违者必损数据/死锁！）**：
-  1. `OMMA.SF.16864` 硬安全下限 **`stall >= 8`**（`<= 6` 在 `M=8192` 立即损坏）；
+  1. `OMMA.SF.16864` 硬安全下限 **`stall >= 8`**（`<= 6` 在大矩阵下立即损坏）；
   2. `OMMA/QMMA` 上 `hi[58]`/`hi[60]` `.reuse` 为非法编码（仅 `hi[59]` 合法）；标量/half2 `.reuse` 仅 `yield==1` 生效；
-  3. MMA 密集环强制 `yield=0` 实测反慢 **`-1.9% ~ -2.9%`**（冲刷 `.reuse` 缓存）；
+  3. MMA 密集环强制 `yield=0` 会冲刷 `.reuse` 缓存导致降速；
   4. `QMMA` 后降低紧邻 `LDS` 的 `stall` 触发多周期 WAR 损坏；`SYNCS` 自旋环禁降 `NOP/LDS`；寄存器重命名必做全核保守隐式多寄存器宽度集合（`OMMA=8, QMMA/LDSM.4=4, LDSM.2/.64=2`）；解析 CUDA 13.2 `.nv_fatbin` cubin 大小须计入 `e_phoff + e_phnum * e_phentsz`。
 
 ---
@@ -105,21 +105,21 @@ __device__ __forceinline__ void sm120_fp4x8_to_half2x4(
 | 2 | **大 `K` FP16 累加溢出 OR 下溢爆炸** | ① 激活/权重内积超 `65504` 吐乱码；② 大尺寸归一化矩阵（如 `127M` 元素，RMS `~8.8e-5`）乘积 `~7.8e-9` 比 FP16 最小 subnormal (`5.96e-8`) 小 `8×` 触发下溢及 `cI-duu^T` 抵消发散！**大 `K` 无论推理或优化器一律 FP32 累加！** |
 | 3 | **SM120 ITS 分支 `shfl` 死锁** | `valid_M % 8 != 0` 时把 `__shfl_xor_sync` 放进 `if (r_val)` 导致死锁 → 无条件执行 `shfl`（无效行填 `0.0f`） |
 | 4 | **`CUtensorMap` 值拷贝非法访存** | TMA 描述符必须驻留 `__grid_constant__`（`.const`），传参写 `Params const&` 严禁值拷贝 |
-| 5 | **TDP 600W 墙降频 & 降无效功耗反提频** | 真实随机比特翻转功耗是全 `0` 的 **`3.51×`**（`522W vs 149W`）；砍掉 `d_gu_ / d_norm_` 与 NVFP4 KV 把 `dmon mem%` 从 `65%→20%` 直接换回 **`+20..+158 MHz`** Boost 主频；但未撞 TDP 墙的轻量/Decode 核降瓦收益为 `0 ms` |
-| 6 | **32B 非整行 `.cs` 写放大 & L2 Pin 过贪** | 32B 转置散写加 `st.global.cs` 提前逐出未满 128B 行反慢 **`-7.1% ~ -17.7%`**；L2 Pinning 钉到 `36 MiB` 反亏，收缩到 `<10–15%` (`7.7–9.3 MiB`) 才正收益 |
-| 7 | **同址近距 `LDG → STG` `7.2×` 停顿** | 读完累加缓冲 `<8` 指令内原地清零触发 LSU 同址冒险（`0.315→2.274 ms`），拉开距离或改线性 `cudaMemsetAsync` (`1,636 GB/s`) |
-| 8 | **非整除维度 / 99 KiB SMEM / 9-Warp Spill** | ViT `4304` / 词表 `248144` 须离线零填充至 64 对齐；动态 SMEM `>101,376 B` 报 `kErrorInternal`；`288t` 9-Warp 未配 `setmaxnreg` 暴 Spill `-39%` |
-| 9 | **`BS=1` 四大陷阱** | `170` blk 仅 `57%` 带宽（需 3–4 blk/SM）；重 `SiLU` 跨千块复制暴慢 `3×`；`128×4` SF 步进 `8×` 放大（改行主序线性副本）；`510`-blk 单地址 `atomicAdd` 争抢（`~4 µs`/栅栏 → 换零栈溢出 + 硬件 `PDL` 从 `520→665.7 tok/s`） |
-| 10 | **20-CTA `atomicAdd(row_ss)` 非结合性** | 并发 FP32 `atomicAdd` 引入 `1 ULP` 舍入差异属正常浮点非结合性，做 100% Bit-Exact 回归校验须在 0-`atomicAdd` 路径上执行 |
-| 11 | **2D Min-SSE 削峰量化反放大激活 `2.8×`** | 5 候选 2D Min-SSE 搜索虽降静态权重 MSE `-9.5%`，但裁剪 `16×16` 块峰值权重会放大重尾激活 `2.8×` 诱发发散；**重尾 Transformer 权重量化用精确 Pure-Amax，且严禁只看静态 MSE 放行！** |
+| 5 | **TDP 600W 墙降频 & 降无效功耗反提频** | 真实随机比特翻转功耗远高于全 `0`；砍掉冗余中间态（如 MLP/Norm 中间缓冲）与低比特 KV 压低 `dmon mem%` 可换回显著 Boost 主频；但未撞 TDP 墙的轻量/Decode 核降瓦无收益 |
+| 6 | **32B 非整行 `.cs` 写放大 & L2 Pin 过贪** | 32B 转置散写加 `st.global.cs` 提前逐出未满 128B 行导致写放大降速；L2 Pinning 钉得过大反亏，须收缩到 L2 有效容量的 `<10–15%` 才正收益 |
+| 7 | **同址近距 `LDG → STG` 严重停顿** | 读完累加缓冲 `<8` 指令内原地清零触发 LSU 同址冒险，拉开距离或改独立线性 `cudaMemsetAsync` |
+| 8 | **非整除维度 / 99 KiB SMEM / 9-Warp Spill** | 非对齐维度须离线零填充至 64 对齐；动态 SMEM `>101,376 B` 报 `kErrorInternal`；`288t` 9-Warp 未配 `setmaxnreg` 会暴 Spill 大幅降速 |
+| 9 | **`BS=1` 四大陷阱** | 每 SM 仅 1 blk 远吃不满带宽（需 3–4 blk/SM）；重 `SiLU` 跨千块重复算暴慢；`128×4` SF 步进 `8×` 放大（改行主序线性副本）；高 SM 卡单地址 `atomicAdd` 栅栏争抢（改零栈溢出分核 + 硬件 `PDL`） |
+| 10 | **多 CTA `atomicAdd(row_ss)` 非结合性** | 并发 FP32 `atomicAdd` 引入 `1 ULP` 舍入差异属正常浮点非结合性，做 100% Bit-Exact 回归校验须在 0-`atomicAdd` 路径上执行 |
+| 11 | **2D Min-SSE 削峰量化反放大激活** | 2D Min-SSE 搜索虽降静态权重 MSE，但裁剪 `16×16` 块峰值权重会显著放大重尾激活诱发发散；**重尾 Transformer 权重量化用精确 Pure-Amax，且严禁只看静态 MSE 放行！** |
 
 ---
 
-## 6. Viola-7B SM120 极限工程经验精华（通用 CUDA / 低比特数值与审计法则）
+## 6. 大规模 SM120 极限工程经验精华（通用 CUDA / 低比特数值与审计法则）
 
 1. **纯驱动零运行时依赖 + 0-Spill 构建硬门禁**：引擎可直连 `libcuda.so.1`（零 `libcudart`/`libcublas`/`libnccl` 依赖），将所有热核 `0 B STACK / 0 B spill` 纳入 ELF64 编译门禁（`-Wall -Wextra -Werror`）。
-2. **多合一 Stream-K + TMA Reduce-Add 融合（F8/F9）**：将多路同输入投影合并为单核（如 3-in-1 Serpentine + 无锁 2-Split Stream-K + 硬件 TMA Reduce-Add 直加残差，消 `452 MB/blk` RMW 与 2 次 Launch）；将门控残差与在线量化/FWHT 融进输出核（先保 BF16 舍入再 FMA，消 `226 MB/blk`）。对称矩阵乘 $XX^\top$ 利用上三角对称性 + 直接 FP32 累加 `mma.m16n8k16.f32.f16` 可达 **`308–373` 等效 TF** 且比中间 FP16 累加还省 32 regs/thr（0 Spill）。
-3. **低比特冷启动校准 & 敏感度分层（`Champ-E26` 法则）**：① 动/静态 Scale Bank 需按真实梯度/激活量级设安全先验（`16×` 余量）+ 首步前 1-microbatch 干跑校准（`0 ms` 稳态开销，断点续训自动跳过）；② 尾部层敏感度是主体层的 **`8–9×`**，共享 GQA 的 `K/V` 路径与 Attention `Q` 路径宜保 MXFP8，中段主体走 NVFP4。
-4. **抗离群点双口径精度审计（Raw + 剔除 Top-32 能量）**：Transformer 前向激活 Top-32 通道（仅占 `0.7%` 维）垄断 `62%–77%` 能量，1D Norm 状态 Top-32 元素垄断 `97%–100%` 能量；数值回归必须同时汇报 **Raw `Rel-L2` 与 Top-32-Excluded `Rel-L2`**，多步稳定性须结合 **Held-Out 纯 BF16 验证集 Loss** 区分良性次线性轨迹漂移（$W \sim t^{0.68}$、验证集差距恒定 `+2e-4`）与真实数值发散。
-5. **显存驻留协同调优**：统筹层驻留数、前置编码器卸载（`0` 常驻）与状态驻留，消除 Host 同步阻塞并将 31.36 GiB 显存压榨至 `76%–78%` MFU（`@838T`）。
+2. **多合一 Stream-K + TMA Reduce-Add 融合**：将多路同输入投影合并为单核（如 3-in-1 Serpentine + 无锁 2-Split Stream-K + 硬件 TMA Reduce-Add 直加残差，消除多次 RMW 与冗余 Launch）；将门控残差与在线量化/FWHT 融进输出核（先保 BF16 舍入再 FMA）。对称矩阵乘 $XX^\top$ 利用上三角对称性 + 直接 FP32 累加 `mma.m16n8k16.f32.f16` 兼顾高吞吐与低寄存器占用（0 Spill）。
+3. **低比特冷启动校准 & 敏感度分层**：① 动/静态 Scale Bank 需按真实梯度/激活量级设安全先验（`16×` 余量）+ 首步前 1-microbatch 干跑校准（0 稳态开销，断点续训自动跳过）；② 尾部层敏感度远高于主体层，共享 GQA 的 `K/V` 路径与 Attention `Q` 路径宜保 MXFP8，中段主体走 NVFP4。
+4. **抗离群点双口径精度审计（Raw + 剔除 Top-32 能量）**：Transformer 前向激活极少数通道垄断绝大部分能量，1D Norm 状态 Top-32 元素几乎垄断全部能量；数值回归必须同时汇报 **Raw `Rel-L2` 与 Top-32-Excluded `Rel-L2`**，多步稳定性须结合 **Held-Out 纯 BF16 验证集 Loss** 区分良性次线性轨迹漂移与真实数值发散。
+5. **显存驻留协同调优**：统筹层驻留数、前置编码器卸载（`0` 常驻）与状态驻留，消除 Host 同步阻塞并榨干可用显存与算力利用率。
 

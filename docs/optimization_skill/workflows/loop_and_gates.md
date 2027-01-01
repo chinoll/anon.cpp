@@ -15,7 +15,7 @@
 2. **5 分钟实测硬件建档 → `hw_spec.json`**：按 [`hardware_sm120_and_cross_arch.md §2`](../knowledge/hardware_sm120_and_cross_arch.md) 实测 `BW_sustained`、各精度冷/热稳态 TFLOPS、2 秒全 `0` vs 高斯 `tdp_throttled` 探针、原生 `half2` 原子、真实 `l2_effective_mib` 与小/大 Batch 交叉点 $M_{\text{cross}}$。
 3. **读齐 4 份模型真源 → `model_dag.md`**：
    - `config.json` + `safetensors` header + `tokenizer.json`/`chat_template.jinja` + **`modeling_*.py` 源码**；
-   - **必核非标准细节**：Embed 缩放是否为 `bf16(sqrt(D))`（如 Gemma4 `50.5` 非 `50.5964`）、RMSNorm 是否有 `+1` 偏移或 `with_scale=False`（如 `v_norm`）、Attention `scale` 是否为 `1.0`、RoPE 是否为 `proportional` 部分旋转、是否存在 KV-Shared 层（如 Gemma4 L24..41 复用 L22/23）或 PLE 残差、`final_logit_softcapping`（贪心可省 `tanhf`）、Gated Attn 是否头内交错 `[Q_h|Gate_h]`；
+   - **必核非标准细节**：Embed 缩放是否为 `bf16(sqrt(D))`（注意 BF16 截断与 FP32 常数差异）、RMSNorm 是否有 `+1` 偏移或无缩放权重（`with_scale=False`）、Attention `scale` 是否为 `1.0`、RoPE 是否为 `proportional` 部分旋转、是否存在跨层 KV 共享或 PLE 残差、`final_logit_softcapping`（贪心可省 `tanhf`）、Gated Attn 是否头内交错 `[Q_h|Gate_h]`；
    - 统计真实数据集 `P50/P95/P99/max` 锁定紧致 `max_seq_len`，核算理论下界与显存并发上限。
 4. **分级导出 `golden_ref`（禁退全 CPU 慢跑）**：
    - 单空闲卡装得下 BF16 → 直接导出 `Sample 0` 的精确 `prompt_ids`、`Layer 0/Mid/Last` 隐状态（**Prefill 后立刻 `h.remove()` 防 Decode 钩子覆写！**）、`prefill_logits`、前 32 步贪心 token IDs，以及 `N >= 20–120` 真实对抗/Holdout 集（含 `L=1, 15, 16, 17`）；
@@ -38,9 +38,13 @@ nsys profile --trace=cuda,nvtx,osrt --cuda-graph-trace=node --sample=none --cpuc
 nsys stats --report cuda_gpu_kern_sum /tmp/opt_r.nsys-rep | head -n 20
 nsys stats --report cuda_api_sum /tmp/opt_r.nsys-rep | head -n 12
 
-# 2. 2秒编译资源与 Spill 扫描（全部自研核）
-cuobjdump --dump-resource-usage build/*.o build/*.so 2>/dev/null | grep -E "Function|REG:|STACK:|SMEM:" | head -n 30
-cuobjdump --dump-sass build/*.o 2>/dev/null | awk '/Function :/{f=$0} /\b(LDL|STL)\b/{c[f]++} END{for(k in c) print c[k], k}'
+# 2. 2秒全量编译资源体检：Spill + 寄存器天花板/悬崖 + I-Cache 代码体积（跨架构通用，支持 .cubin/.o/.so）
+cuobjdump --dump-resource-usage build/*.cubin build/*.o build/*.so 2>/dev/null \
+  | awk '/Function /{f=$2} /REG:/{print f, $0}' | grep -E "STACK:[1-9]|REG:(2[2-5][0-9]|19[2-9])" | head -n 30
+cuobjdump --dump-sass build/*.cubin build/*.o build/*.so 2>/dev/null \
+  | awk '/Function :/{if(f) printf "%6d insns (%5.1f KiB) spill=%d %s\n",n,n*16/1024,sp,f; f=$3; n=0; sp=0} \
+         /\/\*[0-9a-f]+\*\//{n++; if($0~/\b(LDL|STL)\b/) sp++} \
+         END{if(f) printf "%6d insns (%5.1f KiB) spill=%d %s\n",n,n*16/1024,sp,f}' | sort -nr | head -n 15
 
 # 3. 仅针对 Top-1/Top-2 热点核跑 10 指标精简 ncu（绝不对全程序跑！）
 ncu --kernel-name regex:"<TOP1_REGEX>" --launch-skip 2 --launch-count 2 --csv --metrics \
@@ -68,10 +72,10 @@ nvidia-smi dmon -i <GPU> -s pucm -d 1 -c 8
    - ③ **边界完备**：覆盖 `L=1, page-1, page, page+1`、奇数 `M=17,51,137`、Graph `kv_pid=-1 + dummy_page`、ITS `shfl` 无分支、多流同步？
    - ④ **收益与黑名单**：理论上限 `> 5%`（或 `> 3%` 且低风险）且未撞 `dead_ends.md`？
 3. **五层高维跃迁树（当单核 `> 80–85%` 极限、`Spill==0`、空泡 `< 5%` 时停抠单核，按序切入）**：
-   - **① 压状态扩 `maxB`**：KV/GDN State 非对称低比特（NVFP4 KV `-43.75%`、E5M2+NVFP4 GDN State `10×` 并发）+ `P99.9` 紧致 `max_seq_len` + 动态零抢占页池；超大权重走独立流 Pinned PCIe 双缓冲预取（`wait < 1%`）。
+   - **① 压状态扩 `maxB`**：KV/GDN State 非对称低比特（如 NVFP4 KV、E5M2+NVFP4 GDN State 大幅扩容）+ `P99.9` 紧致 `max_seq_len` + 动态零抢占页池；超大权重走独立流 Pinned PCIe 双缓冲预取（`wait < 1%`）。
    - **② 算法级减算力**：首全局锚点层之后中层视觉 Token 剪枝（同步重建 M-RoPE 与调度器有效 token 预算）；对抗集单因子模块混合精度；页表级 Shared Prefix；Prefill 仅末 token 算 LM Head；低并发（`B<=32`）探索 MTP / Prompt-Lookup（**注意：600W 满载大 Batch 算力墙下 MTP 反是负收益！**）。
    - **③ 跨流重叠与 IO 隐藏**：`NonBlocking` 双流跑独立分支（如 Shared Expert，必扫描防抢 SM 倒退）；跨流大缓冲必在主流/静态 `ScratchArena` 分配防副流 `Allocator Retry`；客户端二进制协议 + 多线程解码。
-   - **④ 全周期负载整形**：Refill Watermark + `O(1)` Swap-and-Pop 自动缩桶 + 跨分片零停顿续填 + 请求层局部**降序长度分桶（`desc` 长在前）**（实测 Decode `+2.5%`, E2E `+0.5%`）。
+   - **④ 全周期负载整形**：Refill Watermark + `O(1)` Swap-and-Pop 自动缩桶 + 跨分片零停顿续填 + 请求层局部**降序长度分桶（`desc` 长在前）**。
    - **⑤ 硅片物理工作点**：散热/供电核查 + 按单卡逐档 `bit-exact (diff==0)` 双烤校准显存/核心频偏。
 
 ---
@@ -79,7 +83,7 @@ nvidia-smi dmon -i <GPU> -s pucm -d 1 -c 8
 ## Phase 4：G1–G4 硬门禁与三大故障中断二分树
 
 ### Part A：G1–G4 不可绕过硬门禁（任一 FAIL 禁止合入）
-- **G1 安全与资源**：`ptxas/cuobjdump` 确认热核 `STACK==0, spill==0`、未跌破 Occupancy 悬崖；`compute-sanitizer` 四件套（`memcheck/racecheck/initcheck/synccheck`）在奇数尺寸（`M=17,51,137`, `L=15,16,17`）+ CUDA Graph 下 **0 errors / 0 hazards**；`B=1` & 奇数批 `cos > 0.9999`。
+- **G1 安全与资源**：`ptxas/cuobjdump` 确认热核 `STACK==0, spill==0`、所有 `__global__` 显式标注 `__launch_bounds__(T, minBlocks)`（防省略 `minBlocks` 诱发溢栈）、无非预期寄存器天花板/Occupancy 跌档、无 I-Cache 代码体积失控膨胀（单核 `> 128 KiB` 须复核展开因子与重复内联）；`compute-sanitizer` 四件套（`memcheck/racecheck/initcheck/synccheck`）在奇数尺寸（`M=17,51,137`, `L=15,16,17`）+ CUDA Graph 下 **0 errors / 0 hazards**；`B=1` & 奇数批 `cos > 0.9999`。
 - **G2 独占热稳态纯净测速**：`nvidia-smi` 确认独占；热稳态 `>= 5s`（剥离 Warmup 算 Delta TPS）；`N >= 2*maxB` 且 `avg_active_slots >= 0.98*maxB`（MoE 开 `--diverse`）；记录 `dmon` 功耗与主频，净胜当前 `baseline.json`。
 - **G3 多样本直接质检**：`N=20..120` 对抗/Holdout 集直对比 BF16 Golden，**直接审读最低 F1 / 差异样本**确认 0 颜色/数字/事实幻觉；`total_output_tokens` 变动在 `±2%` 内；8-gram `MaxRep < 0.25`。
 - **G4 裁决**：全绿净胜 → `git commit` + 更新 `baseline.json` & `opt_ledger.md`；否则立即 `git checkout` 回滚 + 工具级根因写入 `dead_ends.md`（连续 2 轮 `<2%` 或失败标 `EXHAUSTED`）。**完成后无条件回 Phase 1 重采 Profile！**
