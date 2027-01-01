@@ -26,7 +26,7 @@ std::vector<int> build_default_buckets(int max_b, const std::vector<int>& custom
             if (b > 0 && b <= max_b) out.push_back(b);
         }
     } else {
-        for (int b : {1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048}) {
+        for (int b : {1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512, 640, 768, 896, 960, 1024, 1536, 2048}) {
             if (b < max_b) out.push_back(b);
         }
     }
@@ -93,6 +93,7 @@ InferenceRuntime::InferenceRuntime(
       backend_(std::move(backend)),
       weights_(std::move(shared_weights)),
       tokenizer_(tokenizer),
+      has_custom_policy_(policy != nullptr),
       policy_(policy ? std::move(policy) : std::make_unique<DefaultSchedulerPolicy>()) {
     if (!backend_) throw std::runtime_error("InferenceRuntime: backend must not be null");
     if (!weights_) weights_ = std::make_shared<WeightStore>();
@@ -192,6 +193,17 @@ bool InferenceRuntime::has_media_inflight() const {
     return media_inflight_.load(std::memory_order_acquire) > 0;
 }
 
+void InferenceRuntime::push_pending_locked(GenerationRequest&& req) {
+    if (pending_.empty()) {
+        pending_uniform_prio_ = true;
+        pending_ref_prio_ = req.priority;
+    } else if (pending_uniform_prio_ && req.priority != pending_ref_prio_) {
+        pending_uniform_prio_ = false;
+    }
+    pending_.push_back(std::move(req));
+    pending_dirty_ = true;
+}
+
 void InferenceRuntime::media_prep_loop() {
     while (!stop_requested_.load(std::memory_order_relaxed)) {
         GenerationRequest req;
@@ -225,7 +237,7 @@ void InferenceRuntime::media_prep_loop() {
         size_t qsz = 0;
         {
             std::lock_guard<std::mutex> lk(queue_mu_);
-            pending_.push_back(std::move(req));
+            push_pending_locked(std::move(req));
             qsz = pending_.size();
         }
         media_inflight_.fetch_sub(1, std::memory_order_release);
@@ -315,7 +327,7 @@ uint64_t InferenceRuntime::submit_async(GenerationRequest req) {
     size_t qsz = 0;
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
-        pending_.push_back(std::move(req));
+        push_pending_locked(std::move(req));
         qsz = pending_.size();
     }
     {
@@ -358,9 +370,9 @@ std::vector<uint64_t> InferenceRuntime::submit_batch_async(std::vector<Generatio
         size_t qsz = 0;
         {
             std::lock_guard<std::mutex> lk(queue_mu_);
-            pending_.insert(pending_.end(),
-                            std::make_move_iterator(text_batch.begin()),
-                            std::make_move_iterator(text_batch.end()));
+            for (auto& req : text_batch) {
+                push_pending_locked(std::move(req));
+            }
             qsz = pending_.size();
         }
         {
@@ -496,17 +508,16 @@ void InferenceRuntime::complete_sequence(ActiveSeq& seq, FinishReason reason) {
     } else if (tokenizer_ && tokenizer_->is_loaded() && !seq.output_tokens.empty()) {
         tail = tokenizer_->decode(seq.output_tokens, seq.req.params.skip_special_tokens);
     }
-    if (seq.req.on_token) {
-        TokenEvent ev;
-        ev.request_id = seq.req.request_id;
-        ev.token_id = -1;
-        ev.text_delta = std::move(tail);
-        ev.is_finished = true;
-        ev.finish_reason = reason;
-        ev.prompt_tokens = static_cast<int>(seq.req.prompt_tokens.size());
-        ev.completion_tokens = static_cast<int>(seq.output_tokens.size());
-        seq.req.on_token(ev);
-    }
+
+    auto on_token = std::move(seq.req.on_token);
+    TokenEvent ev;
+    ev.request_id = seq.req.request_id;
+    ev.token_id = -1;
+    ev.text_delta = std::move(tail);
+    ev.is_finished = true;
+    ev.finish_reason = reason;
+    ev.prompt_tokens = static_cast<int>(seq.req.prompt_tokens.size());
+    ev.completion_tokens = static_cast<int>(seq.output_tokens.size());
 
     int32_t slot = seq.slot_id;
     if (uses_framework_kv()) {
@@ -530,6 +541,10 @@ void InferenceRuntime::complete_sequence(ActiveSeq& seq, FinishReason reason) {
         metrics_.active_slots = slot_mgr_.active_count();
         metrics_.free_kv_pages = uses_framework_kv() ? kv_mgr_.available_pages() : 0;
     }
+
+    if (on_token) {
+        on_token(ev);
+    }
 }
 
 bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
@@ -544,6 +559,7 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
     state.total_kv_pages = uses_framework_kv() ? kv_mgr_.total_pages() : 0;
 
     std::vector<GenerationRequest> batch_candidates;
+    std::vector<GenerationRequest> cancelled_reqs;
     {
         std::lock_guard<std::mutex> lk(queue_mu_);
         if (pending_.empty()) return false;
@@ -552,25 +568,46 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
         if (!refill_active && !policy_->should_admit_prefill(state, rt_cfg_)) {
             return false;
         }
-        policy_->order_pending(pending_, rt_cfg_);
+        if (has_custom_policy_) {
+            custom_policy_buf_.clear();
+            custom_policy_buf_.reserve(pending_.size());
+            for (auto& r : pending_) custom_policy_buf_.push_back(std::move(r));
+            pending_.clear();
+            policy_->order_pending(custom_policy_buf_, rt_cfg_);
+            for (auto& r : custom_policy_buf_) pending_.push_back(std::move(r));
+            custom_policy_buf_.clear();
+        } else {
+            if (pending_dirty_ && pending_.size() > 1) {
+                if (rt_cfg_.schedule_policy == SchedulePolicy::SPT) {
+                    std::stable_sort(pending_.begin(), pending_.end(), [](const auto& a, const auto& b) {
+                        if (a.priority != b.priority) return a.priority > b.priority;
+                        return a.prompt_tokens.size() < b.prompt_tokens.size();
+                    });
+                } else if (rt_cfg_.schedule_policy == SchedulePolicy::LPT) {
+                    std::stable_sort(pending_.begin(), pending_.end(), [](const auto& a, const auto& b) {
+                        if (a.priority != b.priority) return a.priority > b.priority;
+                        return a.prompt_tokens.size() > b.prompt_tokens.size();
+                    });
+                } else if (!pending_uniform_prio_) {
+                    std::stable_sort(pending_.begin(), pending_.end(), [](const auto& a, const auto& b) {
+                        return a.priority > b.priority;
+                    });
+                }
+            }
+            pending_dirty_ = false;
+        }
 
         const int token_budget = rt_cfg_.prefill_chunk_tokens;
         const int est_prefix_toks = (uses_framework_kv() && rt_cfg_.enable_prefix_cache && caps_.supports_prefix_cache)
                                         ? (kv_mgr_.max_prefix_pages() * caps_.page_size) : 0;
         int used_tokens = 0;
-        size_t consumed = 0;
+        batch_candidates.reserve(std::min<size_t>(pending_.size(), static_cast<size_t>(free_now)));
 
-        for (; consumed < pending_.size(); ++consumed) {
-            auto& req = pending_[consumed];
+        while (!pending_.empty()) {
+            auto& req = pending_.front();
             if (req.cancelled && req.cancelled->load(std::memory_order_relaxed)) {
-                if (req.on_token) {
-                    TokenEvent ev;
-                    ev.request_id = req.request_id;
-                    ev.is_finished = true;
-                    ev.finish_reason = FinishReason::Cancelled;
-                    ev.prompt_tokens = static_cast<int>(req.prompt_tokens.size());
-                    req.on_token(ev);
-                }
+                cancelled_reqs.push_back(std::move(req));
+                pending_.pop_front();
                 continue;
             }
             if (static_cast<int>(batch_candidates.size()) >= free_now) {
@@ -583,9 +620,21 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
             }
             used_tokens += est_q_len;
             batch_candidates.push_back(std::move(req));
+            pending_.pop_front();
         }
-        if (consumed > 0) {
-            pending_.erase(pending_.begin(), pending_.begin() + static_cast<ptrdiff_t>(consumed));
+        if (pending_.empty()) {
+            pending_uniform_prio_ = true;
+        }
+    }
+
+    for (auto& req : cancelled_reqs) {
+        if (req.on_token) {
+            TokenEvent ev;
+            ev.request_id = req.request_id;
+            ev.is_finished = true;
+            ev.finish_reason = FinishReason::Cancelled;
+            ev.prompt_tokens = static_cast<int>(req.prompt_tokens.size());
+            req.on_token(ev);
         }
     }
 
@@ -598,9 +647,11 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
     std::vector<int32_t> admitted_slots;
     admitted_slots.reserve(batch_candidates.size());
     std::vector<GenerationRequest> requeue;
+    bool requeue_len_changed = false;
 
     int eff_token_budget = 0;
     for (auto& req : batch_candidates) {
+        const size_t orig_prompt_len = req.prompt_tokens.size();
         if (static_cast<int>(req.prompt_tokens.size()) >= caps_.max_seq_len) {
             req.prompt_tokens.resize(static_cast<size_t>(caps_.max_seq_len - 1));
         }
@@ -613,6 +664,7 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
             media_handle = backend_->prepare_media(req.images, req.raw_media, req.prompt_tokens);
             req.prepared_media = media_handle;
         }
+        const bool len_changed = (req.prompt_tokens.size() != orig_prompt_len);
 
         int prompt_len = static_cast<int>(req.prompt_tokens.size());
         std::vector<int32_t> seq_pages;
@@ -626,9 +678,10 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
             const int prompt_pages_needed = pages_needed_for_tokens(prompt_len);
             prompt_extra = std::max(0, prompt_pages_needed - static_cast<int>(seq_pages.size()));
 
-            const int max_kv_len = std::max(
-                prompt_len,
-                std::min(caps_.max_seq_len, prompt_len + req.params.max_new_tokens) - 1);
+            const int64_t desired_total = static_cast<int64_t>(prompt_len) +
+                                          static_cast<int64_t>(req.params.max_new_tokens);
+            const int64_t capped_total = std::min<int64_t>(static_cast<int64_t>(caps_.max_seq_len), desired_total);
+            const int max_kv_len = static_cast<int>(std::max<int64_t>(prompt_len, capped_total - 1));
             const int total_pages_needed = rt_cfg_.zero_preemption
                 ? pages_needed_for_tokens(max_kv_len)
                 : prompt_pages_needed;
@@ -639,6 +692,11 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
                 kv_mgr_.release_sequence_pages(seq_pages);
                 if (slot_mgr_.active_count() == 0 && admitted_slots.empty()) {
                     // Impossible to satisfy even in an empty pool — fail fast instead of livelocking
+                    {
+                        std::lock_guard<std::mutex> lk(metrics_mu_);
+                        ++metrics_.completed_requests;
+                        ++metrics_.kv_preemptions;
+                    }
                     if (req.on_token) {
                         TokenEvent ev;
                         ev.request_id = req.request_id;
@@ -647,10 +705,8 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
                         ev.prompt_tokens = prompt_len;
                         req.on_token(ev);
                     }
-                    std::lock_guard<std::mutex> lk(metrics_mu_);
-                    ++metrics_.completed_requests;
-                    ++metrics_.kv_preemptions;
                 } else {
+                    if (len_changed) requeue_len_changed = true;
                     requeue.push_back(std::move(req));
                 }
                 continue;
@@ -661,6 +717,7 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
         int eff_len = backend_->estimate_effective_prefill_tokens(uncached_len, media_handle);
         if (!admitted_slots.empty() && eff_token_budget + eff_len > rt_cfg_.prefill_chunk_tokens) {
             if (uses_framework_kv()) kv_mgr_.release_sequence_pages(seq_pages);
+            if (len_changed) requeue_len_changed = true;
             requeue.push_back(std::move(req));
             continue;
         }
@@ -707,9 +764,19 @@ bool InferenceRuntime::try_admit_and_prefill(bool refill_active) {
 
     if (!requeue.empty()) {
         std::lock_guard<std::mutex> lk(queue_mu_);
-        pending_.insert(pending_.begin(),
-                        std::make_move_iterator(requeue.begin()),
-                        std::make_move_iterator(requeue.end()));
+        for (size_t i = requeue.size(); i > 0; --i) {
+            auto& r = requeue[i - 1];
+            if (pending_.empty()) {
+                pending_uniform_prio_ = true;
+                pending_ref_prio_ = r.priority;
+            } else if (pending_uniform_prio_ && r.priority != pending_ref_prio_) {
+                pending_uniform_prio_ = false;
+            }
+            pending_.push_front(std::move(r));
+        }
+        if (requeue_len_changed && rt_cfg_.schedule_policy != SchedulePolicy::FIFO) {
+            pending_dirty_ = true;
+        }
     }
 
     if (pb.items.empty()) return false;
@@ -959,6 +1026,8 @@ void InferenceRuntime::worker_loop() {
         }
     }
     pending_.clear();
+    pending_dirty_ = false;
+    pending_uniform_prio_ = true;
 }
 
 } // namespace anon

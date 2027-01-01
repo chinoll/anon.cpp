@@ -15,6 +15,7 @@
 #include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <netinet/in.h>
 #include <sstream>
@@ -1341,6 +1343,343 @@ void test_batch_pipeline_routing() {
     std::cout << "[PASS] test_batch_pipeline_routing (validation + 3-tier range dispatch + dynamic shrink + CompositeBatchBackend + /health & /metrics)\n";
 }
 
+void test_scheduler_deque_and_buckets() {
+    // 1. Verify refined default decode buckets (including 640, 896, 960)
+    {
+        struct BucketCaptureBackend final : public IModelBackend {
+            std::vector<int> warmed_buckets;
+            ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+                ModelCapabilities c;
+                c.model_name = "bucket-capture";
+                c.vocab_size = 64;
+                c.max_seq_len = rt.max_seq_len;
+                c.max_slots = rt.max_batch_size;
+                c.kv_management = KvManagement::BackendManaged;
+                return c;
+            }
+            void warmup(const std::vector<int>& decode_buckets) override {
+                warmed_buckets = decode_buckets;
+            }
+            void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+                out.assign(b.items.size(), 1);
+            }
+            void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+                out.assign(static_cast<size_t>(b.active_batch), 1);
+            }
+        };
+
+        ModelConfig mcfg;
+        RuntimeConfig rt;
+        rt.max_batch_size = 2048;
+        rt.max_seq_len = 64;
+        auto be = std::make_unique<BucketCaptureBackend>();
+        auto* be_ptr = be.get();
+        InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+        const std::vector<int> expected = {
+            1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512, 640, 768, 896, 960, 1024, 1536, 2048
+        };
+        CHECK(be_ptr->warmed_buckets == expected);
+    }
+
+    // 2. N=10,000 FIFO batch stress test: O(N) dequeue + exact request order preserved
+    double fifo_10k_ms = 0.0;
+    {
+        struct OrderEchoBackend final : public IModelBackend {
+            std::vector<int32_t> admitted_order;
+            ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+                ModelCapabilities c;
+                c.model_name = "fifo-10k-mock";
+                c.vocab_size = 20000;
+                c.max_seq_len = rt.max_seq_len;
+                c.max_slots = rt.max_batch_size;
+                c.kv_management = KvManagement::BackendManaged;
+                return c;
+            }
+            void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+                out.resize(b.items.size());
+                for (size_t i = 0; i < b.items.size(); ++i) {
+                    int32_t tag = b.items[i].token_ids[0];
+                    admitted_order.push_back(tag);
+                    out[i] = tag;
+                }
+            }
+            void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+                out.assign(static_cast<size_t>(b.active_batch), 1);
+            }
+        };
+
+        constexpr int kN = 10000;
+        ModelConfig mcfg;
+        RuntimeConfig rt;
+        rt.max_batch_size = 16;
+        rt.max_seq_len = 32;
+        rt.prefill_chunk_tokens = 1024;
+        rt.schedule_policy = SchedulePolicy::FIFO;
+
+        auto be = std::make_unique<OrderEchoBackend>();
+        auto* be_ptr = be.get();
+        be_ptr->admitted_order.reserve(kN);
+        InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+        runtime.start();
+
+        std::vector<GenerationRequest> reqs(kN);
+        for (int i = 0; i < kN; ++i) {
+            reqs[i].prompt_tokens = {1000 + i};
+            reqs[i].params.max_new_tokens = 2; // 1 prefill token + 1 decode token
+        }
+
+        auto t0 = std::chrono::steady_clock::now();
+        auto res = runtime.generate_batch(std::move(reqs));
+        fifo_10k_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        CHECK(static_cast<int>(res.size()) == kN);
+        CHECK(static_cast<int>(be_ptr->admitted_order.size()) == kN);
+        for (int i = 0; i < kN; ++i) {
+            CHECK(be_ptr->admitted_order[i] == 1000 + i);
+            CHECK(res[i].finish_reason == FinishReason::Length);
+            CHECK(res[i].completion_tokens == 2);
+            CHECK(res[i].output_tokens.size() == 2 && res[i].output_tokens[0] == 1000 + i);
+        }
+        CHECK(fifo_10k_ms < 5000.0);
+        runtime.stop();
+    }
+
+    // 3. DefaultSchedulerPolicy (FIFO mixed-prio, SPT, LPT) with std::deque + KV-pressure requeue
+    {
+        struct TightKvOrderBackend final : public IModelBackend {
+            int num_pages = 6;
+            int page_size = 4;
+            std::mutex mu;
+            std::condition_variable cv;
+            bool gate_on_decode = false;
+            bool decode_entered = false;
+            bool release_decode = false;
+            std::vector<int32_t> admitted_order;
+
+            ModelCapabilities init(int, const ModelConfig&, const RuntimeConfig& rt, WeightStore&) override {
+                ModelCapabilities c;
+                c.model_name = "tight-kv-order";
+                c.vocab_size = 1000;
+                c.max_seq_len = rt.max_seq_len;
+                c.page_size = page_size;
+                c.kv_management = KvManagement::FrameworkPaged;
+                c.num_kv_pages = num_pages;
+                c.max_slots = rt.max_batch_size;
+                c.supports_prefix_cache = false;
+                return c;
+            }
+            void prefill(const PrefillBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+                out.resize(b.items.size());
+                std::lock_guard<std::mutex> lk(mu);
+                for (size_t i = 0; i < b.items.size(); ++i) {
+                    admitted_order.push_back(b.items[i].token_ids[0]);
+                    out[i] = b.items[i].token_ids[0];
+                }
+            }
+            void decode_step(const DecodeBatch& b, std::vector<int32_t>& out, StepProfile*) override {
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    if (gate_on_decode && !decode_entered) {
+                        decode_entered = true;
+                        cv.notify_all();
+                        cv.wait(lk, [&]() { return release_decode; });
+                    }
+                }
+                out.assign(static_cast<size_t>(b.active_batch), 7);
+            }
+        };
+
+        auto run_order_case = [&](SchedulePolicy pol, std::vector<GenerationRequest> reqs,
+                                  const std::vector<int32_t>& expected_order) {
+            ModelConfig mcfg;
+            RuntimeConfig rt;
+            rt.max_batch_size = 4; // Pops up to 4 into batch_candidates, admits 1 (4/6 pages), requeues 3!
+            rt.max_seq_len = 64;
+            rt.page_size = 4;
+            rt.zero_preemption = true;
+            rt.enable_prefix_cache = false;
+            rt.refill_watermark = 1;
+            rt.schedule_policy = pol;
+
+            auto be = std::make_unique<TightKvOrderBackend>();
+            auto* be_ptr = be.get();
+            InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+            runtime.start();
+
+            auto res = runtime.generate_batch(std::move(reqs));
+            CHECK(res.size() == expected_order.size());
+            for (const auto& r : res) {
+                CHECK(r.finish_reason == FinishReason::Length);
+            }
+            CHECK(be_ptr->admitted_order == expected_order);
+            CHECK(runtime.metrics().kv_preemptions == 0);
+            CHECK(runtime.metrics().free_kv_pages == 6);
+            runtime.stop();
+        };
+
+        auto make_req = [](int32_t tag, int len, int32_t prio) {
+            GenerationRequest r;
+            r.priority = prio;
+            r.prompt_tokens.assign(static_cast<size_t>(len), 1);
+            r.prompt_tokens[0] = tag;
+            // max_kv_len = len + max_new_tokens - 1 = 16 -> 4 pages (so only 1 fits in 6 pages!)
+            r.params.max_new_tokens = 17 - len;
+            return r;
+        };
+
+        // 3a. FIFO with mixed priorities + ties (stability within same priority across requeues)
+        {
+            std::vector<GenerationRequest> reqs;
+            reqs.push_back(make_req(10, 4, 10));
+            reqs.push_back(make_req(20, 4, 50));
+            reqs.push_back(make_req(30, 4, 50));
+            reqs.push_back(make_req(40, 4, 90));
+            reqs.push_back(make_req(50, 4, 10));
+            reqs.push_back(make_req(60, 4, 90));
+            run_order_case(SchedulePolicy::FIFO, std::move(reqs), {40, 60, 20, 30, 10, 50});
+        }
+
+        // 3b. SPT with mixed priorities + varying prompt lengths + requeue
+        {
+            std::vector<GenerationRequest> reqs;
+            reqs.push_back(make_req(104, 4, 0));
+            reqs.push_back(make_req(101, 1, 0));
+            reqs.push_back(make_req(103, 3, 0));
+            reqs.push_back(make_req(102, 2, 0));
+            reqs.push_back(make_req(204, 4, 10));
+            reqs.push_back(make_req(202, 2, 10));
+            run_order_case(SchedulePolicy::SPT, std::move(reqs), {202, 204, 101, 102, 103, 104});
+        }
+
+        // 3c. LPT with mixed priorities + varying prompt lengths + requeue
+        {
+            std::vector<GenerationRequest> reqs;
+            reqs.push_back(make_req(104, 4, 0));
+            reqs.push_back(make_req(101, 1, 0));
+            reqs.push_back(make_req(103, 3, 0));
+            reqs.push_back(make_req(102, 2, 0));
+            reqs.push_back(make_req(204, 4, 10));
+            reqs.push_back(make_req(202, 2, 10));
+            run_order_case(SchedulePolicy::LPT, std::move(reqs), {204, 202, 104, 103, 102, 101});
+        }
+
+        // 3d. Requeue into empty pending_ followed by concurrent higher-priority arrival
+        {
+            ModelConfig mcfg;
+            RuntimeConfig rt;
+            rt.max_batch_size = 4;
+            rt.max_seq_len = 64;
+            rt.page_size = 4;
+            rt.zero_preemption = true;
+            rt.enable_prefix_cache = false;
+            rt.refill_watermark = 1;
+            rt.schedule_policy = SchedulePolicy::FIFO;
+
+            auto be = std::make_unique<TightKvOrderBackend>();
+            auto* be_ptr = be.get();
+            be_ptr->gate_on_decode = true;
+            InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+            runtime.start();
+
+            std::mutex done_mu;
+            std::condition_variable done_cv;
+            int remaining = 3;
+            auto attach_cb = [&](GenerationRequest& r) {
+                r.on_token = [&](const TokenEvent& ev) {
+                    if (ev.is_finished) {
+                        std::lock_guard<std::mutex> lk(done_mu);
+                        if (--remaining == 0) done_cv.notify_one();
+                    }
+                };
+            };
+
+            // Submit reqA(prio=10) + reqB(prio=10): both popped -> pending_ becomes empty ->
+            // reqA admitted (4/6 pages), reqB requeued to front of empty pending_.
+            std::vector<GenerationRequest> initial;
+            initial.push_back(make_req(301, 4, 10));
+            initial.push_back(make_req(302, 4, 10));
+            attach_cb(initial[0]);
+            attach_cb(initial[1]);
+            runtime.submit_batch_async(std::move(initial));
+
+            {
+                std::unique_lock<std::mutex> lk(be_ptr->mu);
+                be_ptr->cv.wait(lk, [&]() { return be_ptr->decode_entered; });
+            }
+
+            // Now reqB(prio=10) is already requeued in pending_. Submit higher-prio reqC(prio=90)!
+            GenerationRequest req_hi = make_req(399, 4, 90);
+            attach_cb(req_hi);
+            runtime.submit_async(std::move(req_hi));
+
+            {
+                std::lock_guard<std::mutex> lk(be_ptr->mu);
+                be_ptr->release_decode = true;
+            }
+            be_ptr->cv.notify_all();
+
+            {
+                std::unique_lock<std::mutex> lk(done_mu);
+                done_cv.wait(lk, [&]() { return remaining == 0; });
+            }
+
+            // Order MUST be: reqA(301), then reqC(399, prio 90), then requeued reqB(302, prio 10)!
+            CHECK((be_ptr->admitted_order == std::vector<int32_t>{301, 399, 302}));
+            CHECK(runtime.metrics().free_kv_pages == 6);
+            runtime.stop();
+        }
+
+        // 3e. int64_t overflow safety in max_kv_len with huge max_new_tokens (INT32_MAX)
+        {
+            ModelConfig mcfg;
+            RuntimeConfig rt;
+            rt.max_batch_size = 2;
+            rt.max_seq_len = 16; // needs 4 pages (max_kv_len = 15 -> ceil(15/4) = 4)
+            rt.page_size = 4;
+            rt.zero_preemption = true;
+            rt.enable_prefix_cache = false;
+
+            // With 6 pages (>= 4): succeeds cleanly up to max_seq_len without overflow or preemption
+            {
+                auto be = std::make_unique<TightKvOrderBackend>();
+                be->num_pages = 6;
+                InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+                runtime.start();
+
+                GenerationRequest huge;
+                huge.prompt_tokens = {1, 2, 3, 4};
+                huge.params.max_new_tokens = std::numeric_limits<int32_t>::max();
+                auto res = runtime.generate_sync(std::move(huge));
+                CHECK(res.finish_reason == FinishReason::Length);
+                CHECK(res.completion_tokens == 12); // 4 prompt + 12 output = max_seq_len(16)
+                CHECK(runtime.metrics().kv_preemptions == 0);
+                CHECK(runtime.metrics().free_kv_pages == 6);
+                runtime.stop();
+            }
+
+            // With 3 pages (< 4): properly detects 4-page requirement and fails fast (no int wraparound!)
+            {
+                auto be = std::make_unique<TightKvOrderBackend>();
+                be->num_pages = 3;
+                InferenceRuntime runtime(0, mcfg, rt, std::move(be), std::make_shared<WeightStore>());
+                runtime.start();
+
+                GenerationRequest huge;
+                huge.prompt_tokens = {1, 2, 3, 4};
+                huge.params.max_new_tokens = std::numeric_limits<int32_t>::max();
+                auto res = runtime.generate_sync(std::move(huge));
+                CHECK(res.finish_reason == FinishReason::Error);
+                CHECK(runtime.metrics().free_kv_pages == 3);
+                runtime.stop();
+            }
+        }
+    }
+
+    std::cout << "[PASS] test_scheduler_deque_and_buckets (buckets + N=10000 FIFO in "
+              << fifo_10k_ms << " ms + SPT/LPT/prio requeue + int64 max_kv_len)\n";
+}
+
 #ifdef ANON_ENABLE_CUDA
 void test_cuda_runtime_module() {
     int count = 0;
@@ -1420,6 +1759,7 @@ int main(int argc, char** argv) {
         test_hardware_detector();
         test_zero_preemption_kv_reservation();
         test_batch_pipeline_routing();
+        test_scheduler_deque_and_buckets();
 #ifdef ANON_ENABLE_CUDA
         test_cuda_runtime_module();
 #endif

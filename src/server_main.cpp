@@ -3,6 +3,7 @@
 
 #include <csignal>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -48,6 +49,9 @@ void print_usage(const char* argv0) {
         << "  --page-size <n>           Paged KV block size (default: 16)\n"
         << "  --refill-watermark <n>    Min free slots before admitting prefill (default: auto)\n"
         << "  --shared-prefix <text>    Optional shared system prefix cached across requests\n"
+        << "  --shared-prefix-file <f>  Read shared system prefix verbatim from UTF-8 file\n"
+        << "  --schedule-policy <p>     Pending queue policy: fifo (default) | spt | lpt\n"
+        << "  --read-timeout-ms <n>     HTTP socket read timeout in ms (default: 30000)\n"
         << "  --api-key <key>           Optional Bearer API key\n"
         << "  --backend-opt <json>      Arbitrary JSON object forwarded to backend_options\n"
         << "  --no-cuda-graph           Disable bucketed static CUDA Graph capture\n"
@@ -86,6 +90,22 @@ int main(int argc, char** argv) {
         else if (a == "--page-size")        rt.page_size = std::stoi(need_val("--page-size"));
         else if (a == "--refill-watermark") rt.refill_watermark = std::stoi(need_val("--refill-watermark"));
         else if (a == "--shared-prefix")    shared_prefix = need_val("--shared-prefix");
+        else if (a == "--shared-prefix-file") {
+            std::string pf = need_val("--shared-prefix-file");
+            std::ifstream ifs(pf, std::ios::binary);
+            if (!ifs) throw std::runtime_error("Cannot open --shared-prefix-file: " + pf);
+            std::ostringstream ss;
+            ss << ifs.rdbuf();
+            shared_prefix = ss.str();
+        }
+        else if (a == "--schedule-policy") {
+            std::string pol = need_val("--schedule-policy");
+            if (pol == "fifo") rt.schedule_policy = SchedulePolicy::FIFO;
+            else if (pol == "spt") rt.schedule_policy = SchedulePolicy::SPT;
+            else if (pol == "lpt") rt.schedule_policy = SchedulePolicy::LPT;
+            else throw std::runtime_error("Invalid --schedule-policy: " + pol);
+        }
+        else if (a == "--read-timeout-ms")  http.read_timeout_ms = std::stoi(need_val("--read-timeout-ms"));
         else if (a == "--api-key")          http.api_key = need_val("--api-key");
         else if (a == "--backend-opt")      rt.backend_options = parse_json_str(need_val("--backend-opt"));
         else if (a == "--no-cuda-graph")    rt.enable_cuda_graph = false;
@@ -145,7 +165,7 @@ int main(int argc, char** argv) {
                   << " | scheduler=" << (plugin.has_custom_scheduler_policy() ? "plugin" : "default")
                   << " | protocol=" << (custom_adapter ? custom_adapter->name() : "native") << "\n"
                   << "  Native routes: GET /health | GET /metrics | POST /generate | "
-                  << "POST /generate_bin (raw PNG/WebP/JPEG) | POST /batch\n"
+                  << "POST /generate_bin (raw PNG/WebP/JPEG) | POST /batch | POST /batch_tokens\n"
                   << std::flush;
 
         server.wait();

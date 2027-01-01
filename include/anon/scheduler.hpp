@@ -195,6 +195,7 @@ private:
 
     void worker_loop();
     void media_prep_loop();
+    void push_pending_locked(GenerationRequest&& req);
     bool has_media_inflight() const;
     bool try_admit_and_prefill(bool refill_active = false);
     void run_one_decode_step();
@@ -212,6 +213,7 @@ private:
     std::unique_ptr<IModelBackend> backend_;
     std::shared_ptr<WeightStore> weights_;
     const ITokenizer* tokenizer_ = nullptr;
+    bool has_custom_policy_ = false;
     std::unique_ptr<ISchedulerPolicy> policy_;
 
     ModelCapabilities caps_;
@@ -235,7 +237,11 @@ private:
 
     mutable std::mutex queue_mu_;
     std::condition_variable queue_cv_;
-    std::vector<GenerationRequest> pending_;
+    std::deque<GenerationRequest> pending_;
+    bool pending_dirty_ = false;
+    bool pending_uniform_prio_ = true;
+    int32_t pending_ref_prio_ = 0;
+    std::vector<GenerationRequest> custom_policy_buf_;
 
     std::mutex step_mu_; // Serializes register_shared_prefix() against worker_loop() steps
     std::vector<std::unique_ptr<ActiveSeq>> active_by_slot_;

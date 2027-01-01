@@ -29,7 +29,17 @@ LIB_SRCS := \
 LIB_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(LIB_SRCS))
 LIB_DEPS := $(LIB_OBJS:.o=.d)
 
-.PHONY: all clean test
+.PHONY: all clean test sass-audit sass-opt
+
+# Opt-in SM120 post-compile SASS audit / safe control-word optimizer (disabled by default!)
+PYTHON ?= python3
+sass-audit:
+	@test -n "$(TARGET)" || { echo "Usage: make sass-audit TARGET=path/to/plugin.o"; exit 1; }
+	$(PYTHON) tools/anon_sass_opt.py --audit "$(TARGET)"
+
+sass-opt:
+	@test -n "$(TARGET)" || { echo "Usage: make sass-opt TARGET=path/to/plugin.o"; exit 1; }
+	$(PYTHON) tools/anon_sass_opt.py --patch "$(TARGET)"
 
 -include $(LIB_DEPS)
 

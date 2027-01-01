@@ -357,6 +357,8 @@ void HttpServer::handle_client(int fd) {
                 if (!handle_generate_bin(fd, req, keep_alive)) break;
             } else if (req.method == "POST" && req.path == "/batch") {
                 handle_batch(fd, req, keep_alive);
+            } else if (req.method == "POST" && req.path == "/batch_tokens") {
+                handle_batch_tokens(fd, req, keep_alive);
             } else {
                 HttpResponse r;
                 r.status = 404;
@@ -613,6 +615,110 @@ void HttpServer::handle_batch(int fd, const HttpRequest& req, bool keep_alive) {
 
     HttpResponse resp;
     resp.body = out.dump();
+    send_response(fd, resp, keep_alive);
+}
+
+void HttpServer::handle_batch_tokens(int fd, const HttpRequest& req, bool keep_alive) {
+    // High-throughput zero-JSON binary batch endpoint:
+    // Request headers:
+    //   X-Max-Tokens: <int> (optional, defaults to runtime default_max_new_tokens)
+    //   X-Skip-Special: 0|1 (optional, default 1)
+    // Request body (little-endian):
+    //   uint32 N, uint32 pfx_len, uint32 sfx_len
+    //   int32  pfx[pfx_len]
+    //   int32  sfx[sfx_len]
+    //   uint32 offsets[N + 1]
+    //   int32  flat_items[offsets[N]]
+    // Response body (application/octet-stream, little-endian):
+    //   uint32 N
+    //   uint32 out_offsets[N + 1]
+    //   int32  comp_tokens[N]
+    //   uint8  finish_reasons[N]  (0=None, 1=Stop, 2=Length, 3=Cancelled, 4=Error)
+    //   uint8  flat_utf8[out_offsets[N]]
+    const char* raw = req.body.data();
+    const size_t sz = req.body.size();
+    if (sz < 12) throw std::runtime_error("batch_tokens: body too short");
+
+    uint32_t N = 0, pfx_len = 0, sfx_len = 0;
+    std::memcpy(&N, raw + 0, 4);
+    std::memcpy(&pfx_len, raw + 4, 4);
+    std::memcpy(&sfx_len, raw + 8, 4);
+
+    const size_t hdr_bytes = 12ull
+        + static_cast<size_t>(pfx_len) * 4ull
+        + static_cast<size_t>(sfx_len) * 4ull
+        + (static_cast<size_t>(N) + 1ull) * 4ull;
+    if (hdr_bytes > sz) throw std::runtime_error("batch_tokens: truncated header/offsets");
+
+    const int32_t* pfx = reinterpret_cast<const int32_t*>(raw + 12);
+    const int32_t* sfx = pfx + pfx_len;
+    const uint32_t* offsets = reinterpret_cast<const uint32_t*>(sfx + sfx_len);
+    const uint32_t total_items = offsets[N];
+    const size_t expect_bytes = hdr_bytes + static_cast<size_t>(total_items) * 4ull;
+    if (expect_bytes != sz) throw std::runtime_error("batch_tokens: body size mismatch");
+    const int32_t* flat_items = reinterpret_cast<const int32_t*>(raw + hdr_bytes);
+
+    GenParams params;
+    params.max_new_tokens = pool_.runtime_config().default_max_new_tokens;
+    if (auto it = req.headers.find("x-max-tokens"); it != req.headers.end()) {
+        params.max_new_tokens = std::stoi(it->second);
+    }
+    if (auto it = req.headers.find("x-skip-special"); it != req.headers.end()) {
+        params.skip_special_tokens = (it->second != "0" && it->second != "false");
+    }
+    params.stream_tokens = false;
+
+    std::vector<GenerationRequest> reqs(N);
+    for (uint32_t i = 0; i < N; ++i) {
+        uint32_t b = offsets[i], e = offsets[i + 1];
+        if (b > e || e > total_items) throw std::runtime_error("batch_tokens: invalid item offset");
+        uint32_t item_len = e - b;
+        auto& pt = reqs[i].prompt_tokens;
+        pt.resize(static_cast<size_t>(pfx_len) + item_len + sfx_len);
+        if (pfx_len > 0) std::memcpy(pt.data(), pfx, static_cast<size_t>(pfx_len) * 4ull);
+        if (item_len > 0) std::memcpy(pt.data() + pfx_len, flat_items + b, static_cast<size_t>(item_len) * 4ull);
+        if (sfx_len > 0) std::memcpy(pt.data() + pfx_len + item_len, sfx, static_cast<size_t>(sfx_len) * 4ull);
+        reqs[i].params = params;
+    }
+
+    auto results = pool_.generate_requests_batch(std::move(reqs));
+
+    std::vector<uint32_t> out_offs(static_cast<size_t>(N) + 1ull, 0);
+    std::vector<int32_t> comp_toks(N, 0);
+    std::vector<uint8_t> fin_codes(N, 0);
+    size_t total_utf8 = 0;
+    for (uint32_t i = 0; i < N; ++i) {
+        total_utf8 += results[i].text.size();
+        out_offs[i + 1] = static_cast<uint32_t>(total_utf8);
+        comp_toks[i] = results[i].completion_tokens;
+        fin_codes[i] = static_cast<uint8_t>(results[i].finish_reason);
+    }
+
+    const size_t resp_bytes = 4ull
+        + (static_cast<size_t>(N) + 1ull) * 4ull
+        + static_cast<size_t>(N) * 4ull
+        + static_cast<size_t>(N)
+        + total_utf8;
+    HttpResponse resp;
+    resp.content_type = "application/octet-stream";
+    resp.body.resize(resp_bytes);
+    char* dst = resp.body.data();
+    size_t pos = 0;
+    std::memcpy(dst + pos, &N, 4); pos += 4;
+    std::memcpy(dst + pos, out_offs.data(), (static_cast<size_t>(N) + 1ull) * 4ull);
+    pos += (static_cast<size_t>(N) + 1ull) * 4ull;
+    if (N > 0) {
+        std::memcpy(dst + pos, comp_toks.data(), static_cast<size_t>(N) * 4ull);
+        pos += static_cast<size_t>(N) * 4ull;
+        std::memcpy(dst + pos, fin_codes.data(), static_cast<size_t>(N));
+        pos += static_cast<size_t>(N);
+        for (uint32_t i = 0; i < N; ++i) {
+            if (!results[i].text.empty()) {
+                std::memcpy(dst + pos, results[i].text.data(), results[i].text.size());
+                pos += results[i].text.size();
+            }
+        }
+    }
     send_response(fd, resp, keep_alive);
 }
 

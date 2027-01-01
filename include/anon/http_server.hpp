@@ -121,6 +121,7 @@ private:
     bool handle_generate(int fd, const HttpRequest& req, bool keep_alive);
     bool handle_generate_bin(int fd, const HttpRequest& req, bool keep_alive);
     void handle_batch(int fd, const HttpRequest& req, bool keep_alive);
+    void handle_batch_tokens(int fd, const HttpRequest& req, bool keep_alive);
     HttpResponse handle_health() const;
     HttpResponse handle_metrics() const;
 
